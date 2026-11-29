@@ -17,10 +17,16 @@ CONTROLS = [
         "Outcome::Passed => {\n                    verdict.ok = true;\n                    verdict.reason = format!(\n                        \"No causal witness: affected test(s)",
     ),
     (
-        "misclassify-infra-error-as-runtime-fail",
+        "misclassify-nextest-infra-error-as-runtime-fail",
         "src/selector.rs",
         "return (Outcome::InfraError, 0);\n    }\n    if text.contains(\"0 tests run\")",
         "return (Outcome::RuntimeFail, 0);\n    }\n    if text.contains(\"0 tests run\")",
+    ),
+    (
+        "misclassify-cargo-test-infra-error-as-runtime-fail",
+        "src/selector.rs",
+        "if looks_like_compile_error(text) {\n            return (Outcome::CompileError, 0);\n        }\n        return (Outcome::InfraError, 0);\n    }\n    (Outcome::NoTestsMatched, 0)",
+        "if looks_like_compile_error(text) {\n            return (Outcome::CompileError, 0);\n        }\n        return (Outcome::RuntimeFail, 0);\n    }\n    (Outcome::NoTestsMatched, 0)",
     ),
     (
         "ignore-compile-error-in-fix-mode",
