@@ -1,0 +1,249 @@
+//! End-to-end self-tests for `cargo-causal` covering all 9 causal scenarios
+//! against real temporary Git + Cargo repositories.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn bin_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_cargo-causal"))
+}
+
+fn temp_root(label: &str) -> PathBuf {
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let p = std::env::temp_dir().join(format!("cargo-causal-test-{}-{}-{n}", std::process::id(), label));
+    let _ = fs::remove_dir_all(&p);
+    fs::create_dir_all(&p).unwrap();
+    p
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.com")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.com")
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?} failed:\nstdout: {}\nstderr: {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn run_causal(repo: &Path, target: &Path, args: &[&str]) -> Output {
+    Command::new(bin_path())
+        .arg("causal") // exercises Cargo subcommand dispatch stripping `"causal"`
+        .arg("--repo")
+        .arg(repo)
+        .arg("--target-dir")
+        .arg(target)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn setup_base_repo(root: &Path) -> (PathBuf, PathBuf, String) {
+    let repo = root.join("mini");
+    let target = root.join("target");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::create_dir_all(repo.join("tests")).unwrap();
+
+    fs::write(repo.join("Cargo.toml"), "[package]\nname = \"mini\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+    fs::write(
+        repo.join("src/lib.rs"),
+        r#"/// Check length in bounds.
+///
+/// ```
+/// assert!(mini::is_valid_len(10));
+/// ```
+pub fn is_valid_len(n: usize) -> bool {
+    // Bug: accepts 0!
+    n <= 64
+}
+
+pub fn legacy_internal() -> u32 {
+    7
+}
+
+#[cfg(test)]
+mod unit {
+    use super::*;
+
+    #[test]
+    fn existing_unit() {
+        assert!(is_valid_len(16));
+    }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(repo.join("tests/basic.rs"), "#[test]\nfn basic_ok() {\n    assert!(mini::is_valid_len(10));\n}\n").unwrap();
+
+    // Generate Cargo.lock cleanly.
+    let st = Command::new("cargo").current_dir(&repo).env("CARGO_TARGET_DIR", &target).args(["generate-lockfile", "--quiet"]).status().unwrap();
+    assert!(st.success(), "cargo generate-lockfile failed");
+
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "initial base"]);
+    let base = git(&repo, &["rev-parse", "HEAD"]);
+    (repo, target, base)
+}
+
+#[test]
+fn all_nine_causal_scenarios_verified() {
+    let root = temp_root("all9");
+    let (repo, target, base) = setup_base_repo(&root);
+
+    // 1. Genuine RED -> GREEN fix (integration test) + JSON output check!
+    git(&repo, &["checkout", "-q", "-b", "case1", &base]);
+    fs::write(repo.join("src/lib.rs"), fs::read_to_string(repo.join("src/lib.rs")).unwrap().replace("n <= 64", "n > 0 && n <= 64")).unwrap();
+    fs::write(
+        repo.join("tests/basic.rs"),
+        "#[test]\nfn basic_ok() {\n    assert!(mini::is_valid_len(10));\n}\n\n#[test]\nfn rejects_zero() {\n    assert!(!mini::is_valid_len(0));\n}\n",
+    )
+    .unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "fix zero boundary"]);
+    let out1 = run_causal(&repo, &target, &["--base", &base, "--head", "HEAD", "--mode", "fix", "--json"]);
+    let s1 = String::from_utf8_lossy(&out1.stdout);
+    assert!(out1.status.success(), "case1 failed: {s1}\n{}", String::from_utf8_lossy(&out1.stderr));
+    assert!(
+        s1.contains("\"base_outcome\": \"RUNTIME_FAIL\"") && s1.contains("\"head_outcome\": \"PASSED\"") && s1.contains("\"ok\": true"),
+        "case1 json: {s1}"
+    );
+
+    // 2. Vacuous test already passing on BASE -> MUST FAIL!
+    git(&repo, &["checkout", "-q", "-b", "case2", &base]);
+    fs::write(repo.join("src/lib.rs"), fs::read_to_string(repo.join("src/lib.rs")).unwrap().replace("n <= 64", "n > 0 && n <= 64")).unwrap();
+    fs::write(
+        repo.join("tests/basic.rs"),
+        "#[test]\nfn basic_ok() {\n    assert!(mini::is_valid_len(10));\n}\n\n#[test]\nfn vacuous_mid() {\n    assert!(mini::is_valid_len(32));\n}\n",
+    )
+    .unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "vacuous test"]);
+    let out2 = run_causal(&repo, &target, &["--base", &base, "--head", "HEAD", "--mode", "fix"]);
+    let s2 = String::from_utf8_lossy(&out2.stdout);
+    assert!(!out2.status.success() && s2.contains("ALREADY PASSED"), "case2 should reject vacuous test: {s2}");
+
+    // 3. Compile-only failure (new public API): REJECTED under --mode fix, ACCEPTED under --mode api!
+    git(&repo, &["checkout", "-q", "-b", "case3", &base]);
+    let mut lib3 = fs::read_to_string(repo.join("src/lib.rs")).unwrap();
+    lib3.push_str("\npub fn brand_new_api(x: usize) -> bool { x == 42 }\n");
+    fs::write(repo.join("src/lib.rs"), lib3).unwrap();
+    fs::write(
+        repo.join("tests/basic.rs"),
+        "#[test]\nfn basic_ok() {\n    assert!(mini::is_valid_len(10));\n}\n\n#[test]\nfn test_brand_new_api() {\n    assert!(mini::brand_new_api(42));\n}\n",
+    )
+    .unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "add new api"]);
+    let out3_fix = run_causal(&repo, &target, &["--base", &base, "--head", "HEAD", "--mode", "fix"]);
+    assert!(!out3_fix.status.success() && String::from_utf8_lossy(&out3_fix.stdout).contains("COMPILE_ERROR"), "case3 fix should reject compile error");
+    let out3_api = run_causal(&repo, &target, &["--base", &base, "--head", "HEAD", "--mode", "api"]);
+    let s3_api = String::from_utf8_lossy(&out3_api.stdout);
+    assert!(out3_api.status.success() && s3_api.contains("base=COMPILE_ERROR head=PASSED"), "case3 api should pass: {s3_api}");
+
+    // 4. Broken fix staying RED on HEAD -> MUST FAIL!
+    git(&repo, &["checkout", "-q", "-b", "case4", &base]);
+    fs::write(
+        repo.join("tests/basic.rs"),
+        "#[test]\nfn basic_ok() {\n    assert!(mini::is_valid_len(10));\n}\n\n#[test]\nfn still_broken() {\n    assert!(!mini::is_valid_len(0));\n}\n",
+    )
+    .unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "forgot fix"]);
+    let out4 = run_causal(&repo, &target, &["--base", &base, "--head", "HEAD", "--mode", "fix"]);
+    let s4 = String::from_utf8_lossy(&out4.stdout);
+    assert!(!out4.status.success() && s4.contains("head=RUNTIME_FAIL"), "case4 must fail on HEAD: {s4}");
+
+    // 5. #[ignore]d zero-executed witness -> MUST FAIL!
+    git(&repo, &["checkout", "-q", "-b", "case5", &base]);
+    fs::write(repo.join("src/lib.rs"), fs::read_to_string(repo.join("src/lib.rs")).unwrap().replace("n <= 64", "n > 0 && n <= 64")).unwrap();
+    fs::write(
+        repo.join("tests/basic.rs"),
+        "#[test]\nfn basic_ok() {\n    assert!(mini::is_valid_len(10));\n}\n\n#[test]\n#[ignore]\nfn ignored_witness() {\n    assert!(!mini::is_valid_len(0));\n}\n",
+    )
+    .unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "ignored witness"]);
+    let out5 = run_causal(&repo, &target, &["--base", &base, "--head", "HEAD", "--mode", "fix"]);
+    assert!(!out5.status.success(), "case5 ignored test must FAIL: {}", String::from_utf8_lossy(&out5.stdout));
+
+    // 6. Pure refactor with `Causal-Mode: refactor` trailer (auto mode!) -> MUST PASS!
+    git(&repo, &["checkout", "-q", "-b", "case6", &base]);
+    fs::write(repo.join("src/lib.rs"), fs::read_to_string(repo.join("src/lib.rs")).unwrap().replace("n <= 64", "const MAX: usize = 64;\n    n <= MAX"))
+        .unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "refactor max constant\n\nCausal-Mode: refactor"]);
+    let out6 = run_causal(&repo, &target, &["--base", &base, "--head", "HEAD"]);
+    let s6 = String::from_utf8_lossy(&out6.stdout);
+    assert!(out6.status.success() && s6.contains("mode=refactor"), "case6 refactor auto-infer failed: {s6}");
+
+    // 7. 0-test infrastructure failure on BASE (corrupt Cargo.lock with --locked) -> MUST FAIL as INFRA_ERROR!
+    git(&repo, &["checkout", "-q", "-b", "case7_base", &base]);
+    fs::write(repo.join("Cargo.lock"), "not valid toml === [\n").unwrap();
+    git(&repo, &["add", "Cargo.lock"]);
+    git(&repo, &["commit", "-q", "-m", "corrupt lockfile"]);
+    let bad_base = git(&repo, &["rev-parse", "HEAD"]);
+    git(&repo, &["checkout", "-q", &base, "--", "Cargo.lock"]);
+    fs::write(
+        repo.join("tests/basic.rs"),
+        "#[test]\nfn basic_ok() {\n    assert!(mini::is_valid_len(10));\n}\n\n#[test]\nfn vacuous_under_bad_lock() {\n    assert!(mini::is_valid_len(12));\n}\n",
+    )
+    .unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "fix lockfile + vacuous test"]);
+    let out7 = run_causal(&repo, &target, &["--base", &bad_base, "--head", "HEAD", "--mode", "fix", "--locked"]);
+    let s7 = String::from_utf8_lossy(&out7.stdout);
+    assert!(!out7.status.success() && s7.contains("base=INFRA_ERROR"), "case7 must reject infra error on BASE: {s7}");
+
+    // 8. Mixed src/lib.rs edit (production code + inline #[cfg(test)] mod unit):
+    //    splits ONLY the #[cfg(test)] hunk cleanly onto BASE and proves RED -> GREEN!
+    git(&repo, &["checkout", "-q", "-b", "case8", &base]);
+    let lib8 = fs::read_to_string(repo.join("src/lib.rs"))
+        .unwrap()
+        .replace("n <= 64", "n > 0 && n <= 64")
+        .replace(
+            "fn existing_unit() {\n        assert!(is_valid_len(16));\n    }",
+            "fn existing_unit() {\n        assert!(is_valid_len(16));\n    }\n\n    #[test]\n    fn inline_rejects_zero() {\n        assert!(!is_valid_len(0));\n    }",
+        );
+    fs::write(repo.join("src/lib.rs"), lib8).unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "fix with inline unit test"]);
+    let out8_cargo = run_causal(&repo, &target, &["--base", &base, "--head", "HEAD", "--mode", "fix", "--runner", "cargo"]);
+    let s8_cargo = String::from_utf8_lossy(&out8_cargo.stdout);
+    assert!(out8_cargo.status.success() && s8_cargo.contains("base=RUNTIME_FAIL head=PASSED"), "case8 inline #[cfg(test)] split (cargo) failed: {s8_cargo}");
+    // Also verify with default runner (nextest when installed) so module-qualified `unit::inline_rejects_zero` regex works!
+    let out8_auto = run_causal(&repo, &target, &["--base", &base, "--head", "HEAD", "--mode", "fix"]);
+    let s8_auto = String::from_utf8_lossy(&out8_auto.stdout);
+    assert!(
+        out8_auto.status.success() && s8_auto.contains("base=RUNTIME_FAIL head=PASSED"),
+        "case8 inline #[cfg(test)] split (auto/nextest) failed: {s8_auto}"
+    );
+
+    // 9. API retirement witnessed by a `compile_fail` doctest!
+    //    On BASE `legacy_internal()` is pub so `compile_fail` FAILS (RED); on HEAD it is removed so `compile_fail` PASSES (GREEN)!
+    git(&repo, &["checkout", "-q", "-b", "case9", &base]);
+    let lib9 = fs::read_to_string(repo.join("src/lib.rs"))
+        .unwrap()
+        .replace(
+            "/// ```\n/// assert!(mini::is_valid_len(10));\n/// ```",
+            "/// ```\n/// assert!(mini::is_valid_len(10));\n/// ```\n///\n/// ```compile_fail\n/// let _ = mini::legacy_internal();\n/// ```",
+        )
+        .replace("pub fn legacy_internal() -> u32 {\n    7\n}\n", "");
+    fs::write(repo.join("src/lib.rs"), lib9).unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "retire legacy_internal with compile_fail witness"]);
+    let out9 = run_causal(&repo, &target, &["--base", &base, "--head", "HEAD", "--mode", "fix"]);
+    let s9 = String::from_utf8_lossy(&out9.stdout);
+    assert!(out9.status.success() && s9.contains("doctests=true") && s9.contains("base=RUNTIME_FAIL head=PASSED"), "case9 compile_fail doctest failed: {s9}");
+
+    let _ = fs::remove_dir_all(&root);
+}
