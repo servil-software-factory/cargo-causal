@@ -6,9 +6,17 @@
 //!   for `#[cfg(test)]` modules/items, `#[test]` / `#[cfg_attr(..., test)]` items,
 //!   and doc-comment code fences (`/// ```...`, `//! ```...`).
 
-use std::collections::{BTreeSet, HashSet};
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::path::{Path, PathBuf};
 use std::process::Command;
+
+/// Targeted tests/doctests belonging to one enclosing `Cargo.toml` directory
+/// (relative to the repository root; empty `PathBuf` means repo root).
+#[derive(Clone, Debug, Default)]
+pub struct ManifestTarget {
+    pub tests: Vec<String>,
+    pub doctests: bool,
+}
 
 /// Output of splitting `base..head` into test vs production code changes.
 #[derive(Clone, Debug, Default)]
@@ -18,6 +26,9 @@ pub struct SplitResult {
     pub doctests_touched: bool,
     pub code_files: Vec<String>,
     pub test_files: Vec<String>,
+    /// Affected tests and doctests grouped by nearest enclosing `Cargo.toml` dir
+    /// (handles both Cargo workspaces and multi-manifest repos like `BLAKE3` + `threads/`).
+    pub manifest_targets: BTreeMap<PathBuf, ManifestTarget>,
 }
 
 /// Returns true if `rel_path` is a whole test file by path convention.
@@ -102,13 +113,18 @@ pub fn analyze_rust_file(src: &str) -> RustLineMap {
 
             while j < n {
                 let lt = lines[j].trim();
-                if is_test_attr(lt) {
-                    mark_test_fn = true;
-                }
-                if fn_name.is_none()
-                    && let Some(name) = extract_fn_name(lt)
-                {
-                    fn_name = Some(name);
+                // Inspect item attributes & signature ONLY before the opening `{` so nested
+                // helper `fn`s or `#[test]` items inside a `#[cfg(test)] mod` are NOT attributed
+                // to the outer `mod` span (index_nested_test_fns handles nested `#[test]`s).
+                if !saw_open_brace {
+                    if is_test_attr(lt) {
+                        mark_test_fn = true;
+                    }
+                    if fn_name.is_none()
+                        && let Some(name) = extract_fn_name(lt)
+                    {
+                        fn_name = Some(name);
+                    }
                 }
                 let (min_after_open, delta, had_open) = line_deltas[j];
                 if had_open {
@@ -136,8 +152,9 @@ pub fn analyze_rust_file(src: &str) -> RustLineMap {
                 }
             }
 
-            // If this was a `#[cfg(test)] mod ...` block, ALSO index individual `#[test] fn`s inside it!
-            if is_cfg_test && !is_test {
+            // If this was a `#[cfg(test)] mod ...` block (not a single `#[test] fn`),
+            // index individual `#[test] fn` items inside it accurately!
+            if is_cfg_test && !mark_test_fn {
                 index_nested_test_fns(&lines, &line_deltas, start_line, j, &mut map.test_fn_by_line);
             }
 
@@ -166,7 +183,8 @@ fn index_nested_test_fns(lines: &[&str], deltas: &[(i32, i32, bool)], start: usi
             let mut fn_name = None;
             while j < end {
                 let lt = lines[j].trim();
-                if fn_name.is_none()
+                if !saw_open
+                    && fn_name.is_none()
                     && let Some(name) = extract_fn_name(lt)
                 {
                     fn_name = Some(name);
@@ -185,8 +203,8 @@ fn index_nested_test_fns(lines: &[&str], deltas: &[(i32, i32, bool)], start: usi
                 j += 1;
             }
             if let Some(name) = fn_name {
-                for slot in out.iter_mut().take(j + 1).skip(fn_start + 1) {
-                    *slot = Some(name.clone());
+                for k in fn_start..j {
+                    out[k + 1] = Some(name.clone());
                 }
             }
             depth = cur_depth;
@@ -478,13 +496,28 @@ fn hunk_old_and_new_lines(h: &DiffHunk) -> (Vec<usize>, Vec<usize>) {
     (old_lines, new_lines)
 }
 
+/// Find the nearest enclosing directory containing `Cargo.toml` for `rel_path`
+/// inside `head` (checked via `git show head:<dir>/Cargo.toml`). Returns an
+/// empty `PathBuf` for the repository root.
+fn find_manifest_dir(repo: &Path, rev: &str, rel_path: &str) -> PathBuf {
+    let mut cur = Path::new(rel_path).parent();
+    while let Some(dir) = cur {
+        let candidate = if dir.as_os_str().is_empty() { "Cargo.toml".to_string() } else { format!("{}/Cargo.toml", dir.to_string_lossy().replace('\\', "/")) };
+        if git_show_file(repo, rev, &candidate).is_some() {
+            return dir.to_path_buf();
+        }
+        cur = dir.parent();
+    }
+    PathBuf::new()
+}
+
 /// Split `git diff base..head` cleanly into `test_patch`, affected test names,
-/// doctests flag, and touched code/test files.
+/// doctests flag, touched code/test files, and per-manifest targets.
 pub fn split_diff(repo: &Path, base: &str, head: &str) -> Result<SplitResult, String> {
     let out = Command::new("git")
         .current_dir(repo)
         .env("GIT_TERMINAL_PROMPT", "0")
-        .args(["-c", "core.quotepath=false", "diff", "--no-color", "-U0", "--no-renames", base, head])
+        .args(["-c", "core.quotepath=false", "diff", "--no-color", "-U1", "--no-renames", base, head])
         .output()
         .map_err(|e| format!("spawn git diff: {e}"))?;
     if !out.status.success() {
@@ -498,6 +531,7 @@ pub fn split_diff(repo: &Path, base: &str, head: &str) -> Result<SplitResult, St
     let mut code_files = BTreeSet::new();
     let mut test_files = BTreeSet::new();
     let mut doctests_touched = false;
+    let mut per_manifest: BTreeMap<PathBuf, (BTreeSet<String>, bool)> = BTreeMap::new();
 
     for fd in file_diffs {
         if !is_rust_file(&fd.path) {
@@ -508,21 +542,25 @@ pub fn split_diff(repo: &Path, base: &str, head: &str) -> Result<SplitResult, St
         let head_src = if fd.is_deleted { None } else { git_show_file(repo, head, &fd.path) };
         let base_map = base_src.as_deref().map(analyze_rust_file).unwrap_or_default();
         let head_map = head_src.as_deref().map(analyze_rust_file).unwrap_or_default();
+        let manifest_dir = find_manifest_dir(repo, head, &fd.path);
 
         if is_whole_test_file(&fd.path) {
             test_files.insert(fd.path.clone());
             append_file_patch(&mut test_patch, &fd.header_lines, &fd.hunks);
+            let entry = per_manifest.entry(manifest_dir).or_default();
             for h in &fd.hunks {
                 let (_old_lns, new_lns) = hunk_old_and_new_lines(h);
                 for ln in new_lns {
                     if let Some(Some(name)) = head_map.test_fn_by_line.get(ln) {
                         affected_set.insert(name.clone());
+                        entry.0.insert(name.clone());
                     }
                 }
             }
             if fd.is_new_file {
                 for name in head_map.test_fn_by_line.iter().flatten() {
                     affected_set.insert(name.clone());
+                    entry.0.insert(name.clone());
                 }
             }
             continue;
@@ -548,17 +586,21 @@ pub fn split_diff(repo: &Path, base: &str, head: &str) -> Result<SplitResult, St
 
             if touches_test_or_doctest && all_non_prod {
                 test_hunks.push(h);
+                let entry = per_manifest.entry(manifest_dir.clone()).or_default();
                 for ln in &new_lns {
                     if head_map.doctest_lines.contains(ln) {
                         doctests_touched = true;
+                        entry.1 = true;
                     }
                     if let Some(Some(name)) = head_map.test_fn_by_line.get(*ln) {
                         affected_set.insert(name.clone());
+                        entry.0.insert(name.clone());
                     }
                 }
                 for ln in &old_lns {
                     if base_map.doctest_lines.contains(ln) {
                         doctests_touched = true;
+                        entry.1 = true;
                     }
                 }
             } else {
@@ -566,9 +608,11 @@ pub fn split_diff(repo: &Path, base: &str, head: &str) -> Result<SplitResult, St
                 for ln in &new_lns {
                     if head_map.doctest_lines.contains(ln) {
                         doctests_touched = true;
+                        per_manifest.entry(manifest_dir.clone()).or_default().1 = true;
                     }
                     if let Some(Some(name)) = head_map.test_fn_by_line.get(*ln) {
                         affected_set.insert(name.clone());
+                        per_manifest.entry(manifest_dir.clone()).or_default().0.insert(name.clone());
                     }
                 }
             }
@@ -583,12 +627,19 @@ pub fn split_diff(repo: &Path, base: &str, head: &str) -> Result<SplitResult, St
         }
     }
 
+    let manifest_targets = per_manifest
+        .into_iter()
+        .filter(|(_, (tests, doc))| !tests.is_empty() || *doc)
+        .map(|(dir, (tests, doctests))| (dir, ManifestTarget { tests: tests.into_iter().collect(), doctests }))
+        .collect();
+
     Ok(SplitResult {
         test_patch,
         affected_tests: affected_set.into_iter().collect(),
         doctests_touched,
         code_files: code_files.into_iter().collect(),
         test_files: test_files.into_iter().collect(),
+        manifest_targets,
     })
 }
 
