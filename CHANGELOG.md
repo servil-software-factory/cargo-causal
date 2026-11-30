@@ -11,4 +11,5 @@ All notable changes to `cargo-causal` are documented in this file.
 - Support for both `cargo nextest` and `cargo test` (`--list` + `--exact` leaf filtering), isolated detached Git worktrees with RAII cleanup, Unix `process_group(0)` timeout reaping, and strict outcome classification (`RUNTIME_FAIL`, `PASSED`, `COMPILE_ERROR`, `NO_TESTS_MATCHED`, `INFRA_ERROR`, `TIMEOUT`).
 - Honest commit modes (`fix`, `api`, `perf`, `refactor`) and automatic strictest-mode `Causal-Mode:` commit trailer resolution across commit ranges.
 - `--json`, `--summary-file <PATH>`, and `--github-step-summary` verdict outputs for CI and landing gates.
-- Reproducible crate packaging script (`tools/crates-release.sh`) pinned via `tools/release.toolchain` (`rustc 1.99.1`), 11 end-to-end self-test scenarios, and 5 planted-fault controls (`tools/controls.py`).
+- Diff-scoped LCOV line coverage verification (`--coverage` via `cargo llvm-cov --lcov`, or `--lcov-file <PATH>` for pre-generated LCOV reports), reporting covered/instrumented added executable lines and failing closed on uncovered diff lines.
+- Reproducible crate packaging script (`tools/crates-release.sh`) pinned via `tools/release.toolchain` (`rustc 1.99.1`), 12 end-to-end self-test scenarios, and 6 planted-fault controls (`tools/controls.py`).

@@ -312,5 +312,30 @@ mod sub_tests {
         "case11 summary markdown unexpected:\n{summary_md}"
     );
 
+    // 12. `--lcov-file` diff-line coverage gate: catches an uncovered added executable line
+    //     in `sub/src/lib.rs` (FAIL, exit 1) and passes when every added line is hit (PASS, exit 0).
+    let added_ln =
+        fs::read_to_string(repo.join("sub/src/lib.rs")).unwrap().lines().position(|l| l.contains("if x < 0")).expect("changed line should exist") + 1;
+    let lcov_miss = root.join("miss.info");
+    fs::write(&lcov_miss, format!("SF:{}/sub/src/lib.rs\nDA:{added_ln},0\nend_of_record\n", repo.display())).unwrap();
+    let out12_miss =
+        run_causal(&repo, &target, &["--base", &sub_base, "--head", "HEAD", "--mode", "fix", "--lcov-file", lcov_miss.to_str().unwrap(), "--json"]);
+    let s12_miss = String::from_utf8_lossy(&out12_miss.stdout);
+    assert!(
+        !out12_miss.status.success() && s12_miss.contains("\"coverage_covered_lines\": 0") && s12_miss.contains(&format!("sub/src/lib.rs:{added_ln}")),
+        "case12 uncovered diff line should fail:\n{s12_miss}\n{}",
+        String::from_utf8_lossy(&out12_miss.stderr)
+    );
+
+    let lcov_hit = root.join("hit.info");
+    fs::write(&lcov_hit, format!("SF:{}/sub/src/lib.rs\nDA:{added_ln},2\nend_of_record\n", repo.display())).unwrap();
+    let out12_hit = run_causal(&repo, &target, &["--base", &sub_base, "--head", "HEAD", "--mode", "fix", "--lcov-file", lcov_hit.to_str().unwrap(), "--json"]);
+    let s12_hit = String::from_utf8_lossy(&out12_hit.stdout);
+    assert!(
+        out12_hit.status.success() && s12_hit.contains("\"coverage_covered_lines\": 1") && s12_hit.contains("\"coverage_uncovered\": []"),
+        "case12 covered diff line should pass:\n{s12_hit}\n{}",
+        String::from_utf8_lossy(&out12_hit.stderr)
+    );
+
     let _ = fs::remove_dir_all(&root);
 }

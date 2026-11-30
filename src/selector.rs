@@ -45,7 +45,7 @@ pub struct RunResult {
     pub output: String,
 }
 
-fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<(Option<i32>, String, bool), String> {
+pub(crate) fn run_with_timeout_parts(cmd: &mut Command, timeout: Duration) -> Result<(Option<i32>, String, String, bool), String> {
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(unix)]
     cmd.process_group(0);
@@ -88,8 +88,13 @@ fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<(Option<i32>
 
     let stdout = out_handle.join().unwrap_or_default();
     let stderr = err_handle.join().unwrap_or_default();
+    Ok((status.code(), stdout, stderr, timed_out))
+}
+
+fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<(Option<i32>, String, bool), String> {
+    let (code, stdout, stderr, timed_out) = run_with_timeout_parts(cmd, timeout)?;
     let combined = if stderr.is_empty() { stdout } else { format!("{stdout}\n{stderr}") };
-    Ok((status.code(), combined, timed_out))
+    Ok((code, combined, timed_out))
 }
 
 /// Resolve exact full test paths via `cargo test -- --list` whose leaf equals

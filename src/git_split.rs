@@ -29,6 +29,11 @@ pub struct SplitResult {
     /// Affected tests and doctests grouped by nearest enclosing `Cargo.toml` dir
     /// (handles both Cargo workspaces and multi-manifest repos like `BLAKE3` + `threads/`).
     pub manifest_targets: BTreeMap<PathBuf, ManifestTarget>,
+    /// Added/modified non-test, non-doc-comment, non-blank 1-indexed line numbers
+    /// per changed production Rust file (for `--coverage` / `--lcov-file`).
+    pub added_code_lines: BTreeMap<String, BTreeSet<usize>>,
+    /// Enclosing `Cargo.toml` directories containing changed production code files.
+    pub code_manifest_dirs: BTreeSet<PathBuf>,
 }
 
 /// Returns true if `rel_path` is a whole test file by path convention.
@@ -532,6 +537,8 @@ pub fn split_diff(repo: &Path, base: &str, head: &str) -> Result<SplitResult, St
     let mut test_files = BTreeSet::new();
     let mut doctests_touched = false;
     let mut per_manifest: BTreeMap<PathBuf, (BTreeSet<String>, bool)> = BTreeMap::new();
+    let mut added_code_lines: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
+    let mut code_manifest_dirs: BTreeSet<PathBuf> = BTreeSet::new();
 
     for fd in file_diffs {
         if !is_rust_file(&fd.path) {
@@ -614,6 +621,9 @@ pub fn split_diff(repo: &Path, base: &str, head: &str) -> Result<SplitResult, St
                         affected_set.insert(name.clone());
                         per_manifest.entry(manifest_dir.clone()).or_default().0.insert(name.clone());
                     }
+                    if !line_is_non_prod(*ln, &head_map, &head_src) {
+                        added_code_lines.entry(fd.path.clone()).or_default().insert(*ln);
+                    }
                 }
             }
         }
@@ -624,6 +634,7 @@ pub fn split_diff(repo: &Path, base: &str, head: &str) -> Result<SplitResult, St
         }
         if has_code_hunk {
             code_files.insert(fd.path.clone());
+            code_manifest_dirs.insert(manifest_dir);
         }
     }
 
@@ -640,6 +651,8 @@ pub fn split_diff(repo: &Path, base: &str, head: &str) -> Result<SplitResult, St
         code_files: code_files.into_iter().collect(),
         test_files: test_files.into_iter().collect(),
         manifest_targets,
+        added_code_lines,
+        code_manifest_dirs,
     })
 }
 
