@@ -15,7 +15,7 @@ Implements Half 1 of [Servil Software Factory Manual — Chapter 2: Causal Testi
    - `TIMEOUT` (bounded execution with clean child termination)
 4. Runs the exact same targeted tests on `HEAD` and confirms **GREEN**.
 
-Status: experimental (Milestone 1). Zero third-party dependencies, `unsafe_code = "forbid"`, `clippy::cast_possible_truncation = "deny"`.
+Status: experimental (pre-1.0, dogfooded across `servil-software-factory` repositories). Zero third-party dependencies, `unsafe_code = "forbid"`, `clippy::cast_possible_truncation = "deny"`.
 
 ## Install
 
@@ -35,12 +35,22 @@ cargo causal --base HEAD~1 --mode api       # allows COMPILE_ERROR on BASE -> PA
 cargo causal --base HEAD~1 --mode perf      # allows no test diff, or verifies tests stay green
 cargo causal --base HEAD~1 --mode refactor  # allows no test diff, or verifies compile_fail witness
 
-# Machine-readable JSON verdict for CI / landing gates:
+# Machine-readable JSON verdict or GitHub Actions step summary:
 cargo causal --base origin/main --locked --json
+cargo causal --base origin/main --locked --github-step-summary
+cargo causal --base origin/main --locked --summary-file /tmp/causal.md
 
 # Choose test runner explicitly (default: auto-detects nextest, falls back to cargo test):
 cargo causal --base HEAD~1 --runner nextest
 cargo causal --base HEAD~1 --runner cargo
+```
+
+### GitHub Actions example
+
+```yaml
+- name: Run causal check (BASE..HEAD)
+  if: github.event_name == 'pull_request'
+  run: cargo-causal --base "${{ github.event.pull_request.base.sha }}" --locked --github-step-summary
 ```
 
 ### Commit trailer (`Causal-Mode:`)
@@ -50,6 +60,6 @@ When `--mode` is omitted (`auto`), `cargo-causal` inspects non-merge commits in 
 ## Self-tests & planted-fault controls
 
 ```sh
-cargo test --locked        # 9 end-to-end scenarios against real temporary Git + Cargo repos
-python3 tools/controls.py  # 4 planted-fault controls proving cargo-causal's own checks fail on bugs
+cargo test --locked        # unit tests + 11 end-to-end scenarios against real temporary Git + Cargo repos
+python3 tools/controls.py  # 5 planted-fault controls proving cargo-causal's own checks fail on bugs
 ```

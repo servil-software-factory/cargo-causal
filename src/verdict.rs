@@ -137,6 +137,56 @@ impl Verdict {
         out.push_str("}\n");
         out
     }
+
+    /// Format a compact Markdown table suitable for `$GITHUB_STEP_SUMMARY`.
+    pub fn to_markdown(&self) -> String {
+        let status = if self.ok { "PASS" } else { "FAIL" };
+        let tests = if self.affected_tests.is_empty() {
+            "(none)".to_string()
+        } else {
+            self.affected_tests.iter().map(|t| format!("`{}`", md_escape_cell(t))).collect::<Vec<_>>().join(", ")
+        };
+        format!(
+            "### cargo-causal — {status}\n\n\
+| Field | Value |\n\
+|---|---|\n\
+| Mode | `{}` |\n\
+| Runner | `{}` |\n\
+| Base (`{}`) | `{}` ({} run) |\n\
+| Head (`{}`) | `{}` ({} run) |\n\
+| Affected tests | {} (doctests: `{}`) |\n\
+| Files touched | {} code, {} test |\n\
+| Elapsed | {:.2}s |\n\
+| Detail | {} |\n",
+            md_escape_cell(self.mode.as_str()),
+            md_escape_cell(&self.runner),
+            md_escape_cell(&self.base),
+            md_escape_cell(self.base_outcome.as_str()),
+            self.base_tests_run,
+            md_escape_cell(&self.head),
+            md_escape_cell(self.head_outcome.as_str()),
+            self.head_tests_run,
+            tests,
+            self.doctests_touched,
+            self.code_files_touched.len(),
+            self.test_files_touched.len(),
+            self.elapsed_secs,
+            md_escape_cell(&self.reason),
+        )
+    }
+}
+
+fn md_escape_cell(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '|' => out.push_str("\\|"),
+            '\n' | '\r' => out.push(' '),
+            '`' => out.push('\''),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn json_escape(s: &str) -> String {
@@ -205,4 +255,35 @@ fn push_kv_str_list(out: &mut String, k: &str, items: &[String], comma: bool) {
         out.push(',');
     }
     out.push('\n');
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn markdown_summary_escapes_table_delimiters() {
+        let v = Verdict {
+            mode: Mode::Fix,
+            base: "abc123".into(),
+            head: "def456".into(),
+            runner: "nextest".into(),
+            affected_tests: vec!["foo_test".into()],
+            doctests_touched: false,
+            code_files_touched: vec!["src/lib.rs".into()],
+            test_files_touched: vec!["tests/t.rs".into()],
+            base_outcome: Outcome::RuntimeFail,
+            head_outcome: Outcome::Passed,
+            base_tests_run: 1,
+            head_tests_run: 1,
+            ok: true,
+            reason: "witness | red\n-> `green`".into(),
+            elapsed_secs: 1.25,
+        };
+        let md = v.to_markdown();
+        assert!(md.contains("### cargo-causal — PASS"));
+        assert!(md.contains("| Base (`abc123`) | `RUNTIME_FAIL` (1 run) |"));
+        assert!(md.contains("| Head (`def456`) | `PASSED` (1 run) |"));
+        assert!(md.contains("| Detail | witness \\| red -> 'green' |"));
+    }
 }

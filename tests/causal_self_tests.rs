@@ -299,5 +299,18 @@ mod sub_tests {
         String::from_utf8_lossy(&out10.stderr)
     );
 
+    // 11. `--summary-file` appends a clean Markdown summary table suitable for `$GITHUB_STEP_SUMMARY`.
+    let summary_path = root.join("step-summary.md");
+    let out11 = run_causal(&repo, &target, &["--base", &sub_base, "--head", "HEAD", "--mode", "fix", "--summary-file", summary_path.to_str().unwrap()]);
+    assert!(out11.status.success(), "case11 summary-file run failed: {}", String::from_utf8_lossy(&out11.stderr));
+    let summary_md = fs::read_to_string(&summary_path).expect("summary file should be created");
+    assert!(
+        summary_md.contains("### cargo-causal — PASS")
+            && summary_md.contains("`RUNTIME_FAIL`")
+            && summary_md.contains("`PASSED`")
+            && summary_md.contains("`clamps_negative_to_zero`"),
+        "case11 summary markdown unexpected:\n{summary_md}"
+    );
+
     let _ = fs::remove_dir_all(&root);
 }
