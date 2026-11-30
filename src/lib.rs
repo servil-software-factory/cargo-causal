@@ -10,11 +10,13 @@
 //!    `INFRA_ERROR`, and `TIMEOUT`.
 //! 4. Runs the exact same targeted tests on `head` and verifies GREEN.
 
+pub mod coverage;
 pub mod git_split;
 pub mod selector;
 pub mod verdict;
 pub mod worktree;
 
+use crate::coverage::{collect_lcov, evaluate_diff_coverage};
 use crate::git_split::{ManifestTarget, split_diff};
 use crate::selector::{RunResult, RunnerKind, run_targeted};
 use crate::verdict::{Mode, Outcome, Verdict};
@@ -37,6 +39,10 @@ pub struct CheckConfig {
     pub target_dir: PathBuf,
     pub locked: bool,
     pub timeout: Duration,
+    /// If true, run `cargo llvm-cov --lcov` on HEAD and verify every added/modified executable code line ran.
+    pub coverage: bool,
+    /// Optional pre-generated LCOV report path to evaluate diff coverage against (skips invoking `cargo llvm-cov`).
+    pub lcov_file: Option<PathBuf>,
 }
 
 /// Infer commit mode from `Causal-Mode: <mode>` git trailers across non-merge
@@ -194,6 +200,7 @@ pub fn run_causal_check(cfg: &CheckConfig) -> Result<Verdict, String> {
         head_outcome: Outcome::NotRun,
         base_tests_run: 0,
         head_tests_run: 0,
+        coverage: None,
         ok: false,
         reason: String::new(),
         elapsed_secs: 0.0,
@@ -349,6 +356,25 @@ pub fn run_causal_check(cfg: &CheckConfig) -> Result<Verdict, String> {
                 }
             },
         }
+    }
+
+    if verdict.ok && (cfg.coverage || cfg.lcov_file.is_some()) && !split.added_code_lines.is_empty() {
+        let lcov_text = if let Some(ref path) = cfg.lcov_file {
+            fs::read_to_string(path).map_err(|e| format!("read --lcov-file {}: {e}", path.display()))?
+        } else {
+            let cov_target = cfg.target_dir.join("cov");
+            collect_lcov(&wt_head, &split.code_manifest_dirs, &cov_target, cfg.locked, cfg.timeout)?
+        };
+        let report = evaluate_diff_coverage(&lcov_text, &[&wt_head, &cfg.repo], &split.added_code_lines)?;
+        let complete = report.is_complete();
+        if !complete {
+            verdict.ok = false;
+            verdict.reason = format!(
+                "Diff coverage incomplete: {}/{} added executable line(s) covered; uncovered: {:?}",
+                report.covered_lines, report.instrumented_lines, report.uncovered
+            );
+        }
+        verdict.coverage = Some(report);
     }
 
     verdict.elapsed_secs = t0.elapsed().as_secs_f64();

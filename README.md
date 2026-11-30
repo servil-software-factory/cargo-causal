@@ -35,8 +35,10 @@ cargo causal --base HEAD~1 --mode api       # allows COMPILE_ERROR on BASE -> PA
 cargo causal --base HEAD~1 --mode perf      # allows no test diff, or verifies tests stay green
 cargo causal --base HEAD~1 --mode refactor  # allows no test diff, or verifies compile_fail witness
 
-# Machine-readable JSON verdict or GitHub Actions step summary:
+# Machine-readable JSON verdict, diff line coverage, or GitHub Actions step summary:
 cargo causal --base origin/main --locked --json
+cargo causal --base origin/main --locked --coverage
+cargo causal --base origin/main --locked --lcov-file lcov.info
 cargo causal --base origin/main --locked --github-step-summary
 cargo causal --base origin/main --locked --summary-file /tmp/causal.md
 
@@ -60,6 +62,6 @@ When `--mode` is omitted (`auto`), `cargo-causal` inspects non-merge commits in 
 ## Self-tests & planted-fault controls
 
 ```sh
-cargo test --locked        # unit tests + 11 end-to-end scenarios against real temporary Git + Cargo repos
-python3 tools/controls.py  # 5 planted-fault controls proving cargo-causal's own checks fail on bugs
+cargo test --locked        # unit tests + 12 end-to-end scenarios against real temporary Git + Cargo repos
+python3 tools/controls.py  # 6 planted-fault controls proving cargo-causal's own checks fail on bugs
 ```

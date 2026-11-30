@@ -40,6 +40,12 @@ CONTROLS = [
         'if b.starts_with("```") {',
         "if false {",
     ),
+    (
+        "ignore-uncovered-diff-lines",
+        "src/lib.rs",
+        "let complete = report.is_complete();\n        if !complete {\n            verdict.ok = false;",
+        "let complete = report.is_complete();\n        if !complete {\n            verdict.ok = true;",
+    ),
 ]
 
 

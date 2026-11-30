@@ -1,5 +1,6 @@
 //! Commit modes, targeted runner outcomes, and machine-readable verdicts.
 
+use crate::coverage::DiffCoverageReport;
 use std::fmt;
 
 /// Honest commit classification per Servil Software Factory Manual Chapter 2.
@@ -91,17 +92,23 @@ pub struct Verdict {
     pub head_outcome: Outcome,
     pub base_tests_run: usize,
     pub head_tests_run: usize,
+    pub coverage: Option<DiffCoverageReport>,
     pub ok: bool,
     pub reason: String,
     pub elapsed_secs: f64,
 }
 
 impl Verdict {
-    /// Format a crisp human/agent-readable 4-line summary.
+    /// Format a crisp human/agent-readable summary.
     pub fn to_human_string(&self) -> String {
         let tag = if self.ok { "PASS" } else { "FAIL" };
+        let cov_line = match &self.coverage {
+            Some(c) if c.uncovered.is_empty() => format!("\n  cov:    {}/{} added executable line(s) covered", c.covered_lines, c.instrumented_lines),
+            Some(c) => format!("\n  cov:    {}/{} covered; uncovered: {:?}", c.covered_lines, c.instrumented_lines, c.uncovered),
+            None => String::new(),
+        };
         format!(
-            "cargo-causal [{tag}] mode={} runner={} base={} head={} ({:.2}s)\n  tests:  {:?} (doctests={})\n  files:  code={} test={}\n  detail: {}",
+            "cargo-causal [{tag}] mode={} runner={} base={} head={} ({:.2}s)\n  tests:  {:?} (doctests={})\n  files:  code={} test={}{cov_line}\n  detail: {}",
             self.mode,
             self.runner,
             self.base_outcome,
@@ -131,6 +138,11 @@ impl Verdict {
         push_kv_str(&mut out, "head_outcome", self.head_outcome.as_str(), true);
         push_kv_num(&mut out, "base_tests_run", &self.base_tests_run.to_string(), true);
         push_kv_num(&mut out, "head_tests_run", &self.head_tests_run.to_string(), true);
+        if let Some(cov) = &self.coverage {
+            push_kv_num(&mut out, "coverage_instrumented_lines", &cov.instrumented_lines.to_string(), true);
+            push_kv_num(&mut out, "coverage_covered_lines", &cov.covered_lines.to_string(), true);
+            push_kv_str_list(&mut out, "coverage_uncovered", &cov.uncovered, true);
+        }
         push_kv_bool(&mut out, "ok", self.ok, true);
         push_kv_str(&mut out, "reason", &self.reason, true);
         push_kv_num(&mut out, "elapsed_s", &format!("{:.2}", self.elapsed_secs), false);
@@ -146,6 +158,14 @@ impl Verdict {
         } else {
             self.affected_tests.iter().map(|t| format!("`{}`", md_escape_cell(t))).collect::<Vec<_>>().join(", ")
         };
+        let cov_row = match &self.coverage {
+            Some(c) if c.uncovered.is_empty() => format!("| Diff coverage | {}/{} covered |\n", c.covered_lines, c.instrumented_lines),
+            Some(c) => {
+                let list = c.uncovered.iter().map(|u| format!("`{}`", md_escape_cell(u))).collect::<Vec<_>>().join(", ");
+                format!("| Diff coverage | {}/{} covered (uncovered: {list}) |\n", c.covered_lines, c.instrumented_lines)
+            }
+            None => String::new(),
+        };
         format!(
             "### cargo-causal — {status}\n\n\
 | Field | Value |\n\
@@ -156,6 +176,7 @@ impl Verdict {
 | Head (`{}`) | `{}` ({} run) |\n\
 | Affected tests | {} (doctests: `{}`) |\n\
 | Files touched | {} code, {} test |\n\
+{cov_row}\
 | Elapsed | {:.2}s |\n\
 | Detail | {} |\n",
             md_escape_cell(self.mode.as_str()),
@@ -276,6 +297,7 @@ mod tests {
             head_outcome: Outcome::Passed,
             base_tests_run: 1,
             head_tests_run: 1,
+            coverage: None,
             ok: true,
             reason: "witness | red\n-> `green`".into(),
             elapsed_secs: 1.25,

@@ -26,6 +26,8 @@ OPTIONS:
     --target-dir <PATH>    Shared Cargo target directory (default: <repo>/target/causal)
     --timeout <SECS>       Per-run timeout in seconds (default: 300)
     --locked               Pass --locked to cargo test / cargo nextest
+    --coverage             Verify every added/modified executable code line executed (via cargo llvm-cov --lcov)
+    --lcov-file <PATH>     Verify diff line coverage against an existing LCOV file (no cargo-llvm-cov needed)
     --json                 Emit machine-readable JSON verdict
     --summary-file <PATH>  Append Markdown summary table to <PATH>
     --github-step-summary  Append Markdown summary table to $GITHUB_STEP_SUMMARY (if set)
@@ -57,6 +59,8 @@ fn main() -> ExitCode {
     let mut target_dir_arg: Option<PathBuf> = None;
     let mut timeout_secs: u64 = 300;
     let mut locked = false;
+    let mut coverage = false;
+    let mut lcov_file: Option<PathBuf> = None;
     let mut json_out = false;
     let mut summary_file: Option<PathBuf> = None;
     let mut github_step_summary = false;
@@ -127,6 +131,14 @@ fn main() -> ExitCode {
                 }
             },
             "--locked" => locked = true,
+            "--coverage" => coverage = true,
+            "--lcov-file" => match next_val(&mut i, "--lcov-file") {
+                Ok(v) => lcov_file = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("cargo-causal: {e}");
+                    return ExitCode::from(2);
+                }
+            },
             "--json" => json_out = true,
             "--summary-file" => match next_val(&mut i, "--summary-file") {
                 Ok(v) => summary_file = Some(PathBuf::from(v)),
@@ -172,7 +184,7 @@ fn main() -> ExitCode {
     };
     let target_dir = target_dir_arg.unwrap_or_else(|| repo.join("target").join("causal"));
 
-    let cfg = CheckConfig { repo, base, head, mode, runner, target_dir, locked, timeout: Duration::from_secs(timeout_secs) };
+    let cfg = CheckConfig { repo, base, head, mode, runner, target_dir, locked, timeout: Duration::from_secs(timeout_secs), coverage, lcov_file };
 
     match run_causal_check(&cfg) {
         Ok(verdict) => {
