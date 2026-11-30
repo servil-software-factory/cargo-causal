@@ -245,5 +245,59 @@ fn all_nine_causal_scenarios_verified() {
     let s9 = String::from_utf8_lossy(&out9.stdout);
     assert!(out9.status.success() && s9.contains("doctests=true") && s9.contains("base=RUNTIME_FAIL head=PASSED"), "case9 compile_fail doctest failed: {s9}");
 
+    // 10. Multi-manifest sub-crate (`sub/Cargo.toml` standalone, NOT a workspace member!) AND helper
+    //     `fn helper_before_test()` inside `#[cfg(test)] mod unit`: verifies BOTH sub-crate targeting
+    //     AND that helper_before_test is NOT misattributed as a test name!
+    git(&repo, &["checkout", "-q", "-b", "case10_base", &base]);
+    fs::create_dir_all(repo.join("sub/src")).unwrap();
+    fs::write(repo.join("sub/Cargo.toml"), "[package]\nname = \"subcrate\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+    fs::write(
+        repo.join("sub/src/lib.rs"),
+        r#"pub fn clamp_pos(x: i32) -> i32 {
+    // Bug: returns negative!
+    x
+}
+
+#[cfg(test)]
+mod sub_tests {
+    use super::*;
+
+    fn helper_before_test(v: i32) -> i32 {
+        clamp_pos(v)
+    }
+
+    #[test]
+    fn positive_ok() {
+        assert_eq!(helper_before_test(5), 5);
+    }
+}
+"#,
+    )
+    .unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "add standalone subcrate"]);
+    let sub_base = git(&repo, &["rev-parse", "HEAD"]);
+    let sub_fixed = fs::read_to_string(repo.join("sub/src/lib.rs"))
+        .unwrap()
+        .replace("// Bug: returns negative!\n    x", "if x < 0 { 0 } else { x }")
+        .replace(
+            "fn positive_ok() {\n        assert_eq!(helper_before_test(5), 5);\n    }",
+            "fn positive_ok() {\n        assert_eq!(helper_before_test(5), 5);\n    }\n\n    #[test]\n    fn clamps_negative_to_zero() {\n        assert_eq!(helper_before_test(-3), 0);\n    }",
+        );
+    fs::write(repo.join("sub/src/lib.rs"), sub_fixed).unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "fix negative clamp in subcrate"]);
+    let out10 = run_causal(&repo, &target, &["--base", &sub_base, "--head", "HEAD", "--mode", "fix", "--json"]);
+    let s10 = String::from_utf8_lossy(&out10.stdout);
+    assert!(
+        out10.status.success()
+            && s10.contains("\"base_outcome\": \"RUNTIME_FAIL\"")
+            && s10.contains("\"head_outcome\": \"PASSED\"")
+            && s10.contains("clamps_negative_to_zero")
+            && !s10.contains("helper_before_test"),
+        "case10 multi-manifest + helper filter failed:\n{s10}\n{}",
+        String::from_utf8_lossy(&out10.stderr)
+    );
+
     let _ = fs::remove_dir_all(&root);
 }

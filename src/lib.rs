@@ -15,10 +15,11 @@ pub mod selector;
 pub mod verdict;
 pub mod worktree;
 
-use crate::git_split::split_diff;
-use crate::selector::{RunnerKind, run_targeted};
+use crate::git_split::{ManifestTarget, split_diff};
+use crate::selector::{RunResult, RunnerKind, run_targeted};
 use crate::verdict::{Mode, Outcome, Verdict};
 use crate::worktree::ScratchWorktrees;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -91,6 +92,85 @@ fn tail_snippet(s: &str, max_chars: usize) -> String {
     if chars.len() <= max_chars { s.to_string() } else { chars[chars.len() - max_chars..].iter().collect() }
 }
 
+fn run_across_manifests(
+    wt_root: &Path,
+    targets: &BTreeMap<PathBuf, ManifestTarget>,
+    runner: RunnerKind,
+    target_dir: &Path,
+    locked: bool,
+    timeout: Duration,
+    require_all_pass: bool,
+) -> Result<RunResult, String> {
+    if targets.is_empty() {
+        return Ok(RunResult { outcome: Outcome::NoTestsMatched, tests_run: 0, output: String::new() });
+    }
+    let mut total_run = 0usize;
+    let mut combined = String::new();
+    let mut saw_runtime_fail = false;
+    let mut saw_compile_error = false;
+    let mut saw_passed = false;
+
+    for (manifest_rel, tgt) in targets {
+        let work_dir = if manifest_rel.as_os_str().is_empty() { wt_root.to_path_buf() } else { wt_root.join(manifest_rel) };
+        if !work_dir.join("Cargo.toml").exists() {
+            // Manifest directory did not exist on BASE (new sub-crate added in HEAD -> CompileError).
+            saw_compile_error = true;
+            if require_all_pass {
+                return Ok(RunResult { outcome: Outcome::InfraError, tests_run: total_run, output: format!("missing Cargo.toml in {}", work_dir.display()) });
+            }
+            continue;
+        }
+        let res = run_targeted(&work_dir, runner, &tgt.tests, tgt.doctests, target_dir, locked, timeout)?;
+        total_run += res.tests_run;
+        if !res.output.is_empty() {
+            if !combined.is_empty() {
+                combined.push('\n');
+            }
+            combined.push_str(&res.output);
+        }
+        match res.outcome {
+            Outcome::Passed => saw_passed = true,
+            Outcome::RuntimeFail => {
+                saw_runtime_fail = true;
+                if require_all_pass {
+                    return Ok(RunResult { outcome: Outcome::RuntimeFail, tests_run: total_run, output: combined });
+                }
+            }
+            Outcome::CompileError => {
+                saw_compile_error = true;
+                if require_all_pass {
+                    return Ok(RunResult { outcome: Outcome::CompileError, tests_run: total_run, output: combined });
+                }
+            }
+            Outcome::InfraError | Outcome::Timeout => {
+                return Ok(RunResult { outcome: res.outcome, tests_run: total_run, output: combined });
+            }
+            Outcome::NoTestsMatched => {
+                if require_all_pass {
+                    return Ok(RunResult { outcome: Outcome::NoTestsMatched, tests_run: total_run, output: combined });
+                }
+            }
+            other => {
+                return Ok(RunResult { outcome: other, tests_run: total_run, output: combined });
+            }
+        }
+    }
+
+    let outcome = if require_all_pass {
+        if saw_passed && !saw_runtime_fail && !saw_compile_error && total_run > 0 { Outcome::Passed } else { Outcome::NoTestsMatched }
+    } else if saw_runtime_fail {
+        // If at least one affected crate compiled on BASE and failed at runtime, that IS a true RED witness!
+        Outcome::RuntimeFail
+    } else if saw_compile_error {
+        Outcome::CompileError
+    } else if saw_passed {
+        Outcome::Passed
+    } else {
+        Outcome::NoTestsMatched
+    };
+    Ok(RunResult { outcome, tests_run: total_run, output: combined })
+}
+
 /// Execute the deterministic RED->GREEN counterfactual causal check.
 pub fn run_causal_check(cfg: &CheckConfig) -> Result<Verdict, String> {
     let t0 = Instant::now();
@@ -153,7 +233,7 @@ pub fn run_causal_check(cfg: &CheckConfig) -> Result<Verdict, String> {
     let apply_check = Command::new("git")
         .current_dir(&wt_base)
         .env("GIT_TERMINAL_PROMPT", "0")
-        .args(["apply", "--unidiff-zero", "--check"])
+        .args(["apply", "--check"])
         .arg(&patch_path)
         .output()
         .map_err(|e| format!("spawn git apply --check: {e}"))?;
@@ -168,7 +248,7 @@ pub fn run_causal_check(cfg: &CheckConfig) -> Result<Verdict, String> {
     let apply_run = Command::new("git")
         .current_dir(&wt_base)
         .env("GIT_TERMINAL_PROMPT", "0")
-        .args(["apply", "--unidiff-zero"])
+        .arg("apply")
         .arg(&patch_path)
         .output()
         .map_err(|e| format!("spawn git apply: {e}"))?;
@@ -182,12 +262,12 @@ pub fn run_causal_check(cfg: &CheckConfig) -> Result<Verdict, String> {
 
     let base_target = cfg.target_dir.join("base");
     let head_target = cfg.target_dir.join("head");
-    let base_res = run_targeted(&wt_base, cfg.runner, &split.affected_tests, split.doctests_touched, &base_target, cfg.locked, cfg.timeout)?;
+    let base_res = run_across_manifests(&wt_base, &split.manifest_targets, cfg.runner, &base_target, cfg.locked, cfg.timeout, false)?;
     verdict.base_outcome = base_res.outcome;
     verdict.base_tests_run = base_res.tests_run;
 
     let wt_head = scratch.add("wt-head", &cfg.head)?;
-    let head_res = run_targeted(&wt_head, cfg.runner, &split.affected_tests, split.doctests_touched, &head_target, cfg.locked, cfg.timeout)?;
+    let head_res = run_across_manifests(&wt_head, &split.manifest_targets, cfg.runner, &head_target, cfg.locked, cfg.timeout, true)?;
     verdict.head_outcome = head_res.outcome;
     verdict.head_tests_run = head_res.tests_run;
 
