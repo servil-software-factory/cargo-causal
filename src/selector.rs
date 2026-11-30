@@ -350,3 +350,27 @@ fn parse_nextest_summary(text: &str) -> Option<(usize, usize)> {
     }
     last
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nextest_classifier_distinguishes_infra_compile_empty_and_runtime_fail() {
+        // 0-test non-zero exit (e.g. corrupt Cargo.lock under --locked) MUST be InfraError, never RuntimeFail!
+        assert_eq!(classify_nextest_output(Some(101), "error: failed to parse lock file"), (Outcome::InfraError, 0));
+        assert_eq!(classify_nextest_output(Some(101), "error[E0425]: cannot find function `foo`"), (Outcome::CompileError, 0));
+        assert_eq!(classify_nextest_output(Some(0), "Summary [ 0.001s] 0 tests run: 0 passed, 0 skipped"), (Outcome::NoTestsMatched, 0));
+        assert_eq!(classify_nextest_output(Some(100), "Summary [ 0.012s] 2 tests run: 1 passed, 1 failed"), (Outcome::RuntimeFail, 2));
+        assert_eq!(classify_nextest_output(Some(0), "Summary [ 0.012s] 3 tests run: 3 passed, 0 skipped"), (Outcome::Passed, 3));
+    }
+
+    #[test]
+    fn cargo_test_classifier_distinguishes_infra_compile_empty_and_runtime_fail() {
+        assert_eq!(classify_cargo_test_output(Some(101), "error: failed to parse lock file"), (Outcome::InfraError, 0));
+        assert_eq!(classify_cargo_test_output(Some(101), "error[E0425]: cannot find function `foo`"), (Outcome::CompileError, 0));
+        assert_eq!(classify_cargo_test_output(Some(0), "test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured"), (Outcome::NoTestsMatched, 0));
+        assert_eq!(classify_cargo_test_output(Some(101), "test result: FAILED. 1 passed; 1 failed; 0 ignored"), (Outcome::RuntimeFail, 2));
+        assert_eq!(classify_cargo_test_output(Some(0), "test result: ok. 2 passed; 0 failed; 0 ignored"), (Outcome::Passed, 2));
+    }
+}
