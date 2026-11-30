@@ -53,3 +53,4 @@ When `--mode` is omitted (`auto`), `cargo-causal` inspects non-merge commits in 
 cargo test --locked        # 9 end-to-end scenarios against real temporary Git + Cargo repos
 python3 tools/controls.py  # 4 planted-fault controls proving cargo-causal's own checks fail on bugs
 ```
+<!-- causal control -->
