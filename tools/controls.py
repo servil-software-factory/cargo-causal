@@ -17,16 +17,16 @@ CONTROLS = [
         "Outcome::Passed => {\n                    verdict.ok = true;\n                    verdict.reason = format!(\n                        \"No causal witness: affected test(s)",
     ),
     (
-        "misclassify-nextest-infra-error-as-runtime-fail",
+        "misclassify-infra-error-as-runtime-fail",
         "src/selector.rs",
-        "return (Outcome::InfraError, 0);\n    }\n    if text.contains(\"0 tests run\")",
-        "return (Outcome::RuntimeFail, 0);\n    }\n    if text.contains(\"0 tests run\")",
+        "        if no_tests_hint {\n            return (Outcome::NoTestsMatched, 0);\n        }\n        return (Outcome::InfraError, 0);",
+        "        if no_tests_hint {\n            return (Outcome::NoTestsMatched, 0);\n        }\n        return (Outcome::RuntimeFail, 0);",
     ),
     (
-        "misclassify-cargo-test-infra-error-as-runtime-fail",
+        "accept-nonzero-exit-with-zero-failed-as-passed",
         "src/selector.rs",
-        "if looks_like_compile_error(text) {\n            return (Outcome::CompileError, 0);\n        }\n        return (Outcome::InfraError, 0);\n    }\n    (Outcome::NoTestsMatched, 0)",
-        "if looks_like_compile_error(text) {\n            return (Outcome::CompileError, 0);\n        }\n        return (Outcome::RuntimeFail, 0);\n    }\n    (Outcome::NoTestsMatched, 0)",
+        "return if code == Some(0) { (Outcome::Passed, ran) } else { (Outcome::InfraError, ran) };",
+        "return (Outcome::Passed, ran);",
     ),
     (
         "ignore-compile-error-in-fix-mode",

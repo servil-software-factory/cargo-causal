@@ -152,7 +152,6 @@ pub fn run_targeted(
 
     let mut combined = String::new();
     let mut total_run = 0usize;
-    let mut outcome = Outcome::Passed;
 
     if !test_names.is_empty() {
         match runner {
@@ -218,7 +217,7 @@ pub fn run_targeted(
         }
     }
 
-    if run_doctests && outcome == Outcome::Passed {
+    if run_doctests {
         let mut cmd = Command::new("cargo");
         cmd.current_dir(work_dir).env("CARGO_TARGET_DIR", target_dir).args(["test", "--doc", "--color", "never"]);
         if locked {
@@ -235,13 +234,12 @@ pub fn run_targeted(
 
         let (doc_outcome, doc_ran) = classify_cargo_test_output(code, &text);
         total_run += doc_ran;
-        outcome = doc_outcome;
+        if doc_outcome != Outcome::Passed {
+            return Ok(RunResult { outcome: doc_outcome, tests_run: total_run, output: combined });
+        }
     }
 
-    if total_run == 0 && outcome == Outcome::Passed {
-        outcome = Outcome::NoTestsMatched;
-    }
-
+    let outcome = if total_run == 0 { Outcome::NoTestsMatched } else { Outcome::Passed };
     Ok(RunResult { outcome, tests_run: total_run, output: combined })
 }
 
@@ -249,36 +247,38 @@ fn looks_like_compile_error(text: &str) -> bool {
     text.contains("error[E") || text.contains("could not compile `") || text.contains("aborting due to ")
 }
 
-/// Strictly parse `cargo nextest` output.
-/// A non-zero exit with NO parsed test-failure summary is classified as `INFRA_ERROR`,
-/// NEVER `RUNTIME_FAIL` (prevents corrupt `Cargo.lock` or runner crashes from masquerading
-/// as semantic RED witnesses!).
-pub fn classify_nextest_output(code: Option<i32>, text: &str) -> (Outcome, usize) {
-    if let Some((ran, failed)) = parse_nextest_summary(text) {
+/// Shared fail-closed summary-to-outcome classifier across `cargo nextest` and `cargo test`.
+fn classify_summary(code: Option<i32>, text: &str, summary: Option<(usize, usize)>, no_tests_hint: bool, silent_zero_is_no_tests: bool) -> (Outcome, usize) {
+    if let Some((ran, failed)) = summary {
         if ran == 0 {
             return (Outcome::NoTestsMatched, 0);
         }
         if failed > 0 {
             return (Outcome::RuntimeFail, ran);
         }
-        if code == Some(0) {
-            return (Outcome::Passed, ran);
-        }
-        return (Outcome::InfraError, ran);
+        return if code == Some(0) { (Outcome::Passed, ran) } else { (Outcome::InfraError, ran) };
     }
     if code != Some(0) {
         if looks_like_compile_error(text) {
             return (Outcome::CompileError, 0);
         }
-        if text.contains("0 tests run") {
+        if no_tests_hint {
             return (Outcome::NoTestsMatched, 0);
         }
         return (Outcome::InfraError, 0);
     }
-    if text.contains("0 tests run") {
+    if no_tests_hint || silent_zero_is_no_tests {
         return (Outcome::NoTestsMatched, 0);
     }
     (Outcome::InfraError, 0)
+}
+
+/// Strictly parse `cargo nextest` output.
+/// A non-zero exit with NO parsed test-failure summary is classified as `INFRA_ERROR`,
+/// NEVER `RUNTIME_FAIL` (prevents corrupt `Cargo.lock` or runner crashes from masquerading
+/// as semantic RED witnesses!).
+pub fn classify_nextest_output(code: Option<i32>, text: &str) -> (Outcome, usize) {
+    classify_summary(code, text, parse_nextest_summary(text), text.contains("0 tests run"), false)
 }
 
 /// Strictly parse `cargo test` / `cargo test --doc` output across one or more test binaries.
@@ -288,50 +288,28 @@ pub fn classify_cargo_test_output(code: Option<i32>, text: &str) -> (Outcome, us
     let mut saw_summary = false;
 
     for line in text.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("test result: ") {
-            // Format: `test result: ok. 3 passed; 0 failed; 0 ignored; ...`
-            if let Some((_, counts)) = rest.split_once(". ") {
-                let mut passed = None;
-                let mut failed = None;
-                for part in counts.split(';') {
-                    let p = part.trim();
-                    if let Some(n) = p.strip_suffix(" passed") {
-                        passed = n.trim().parse::<usize>().ok();
-                    } else if let Some(n) = p.strip_suffix(" failed") {
-                        failed = n.trim().parse::<usize>().ok();
-                    }
+        if let Some(rest) = line.trim().strip_prefix("test result: ")
+            && let Some((_, counts)) = rest.split_once(". ")
+        {
+            let mut passed = None;
+            let mut failed = None;
+            for part in counts.split(';') {
+                let p = part.trim();
+                if let Some(n) = p.strip_suffix(" passed") {
+                    passed = n.trim().parse::<usize>().ok();
+                } else if let Some(n) = p.strip_suffix(" failed") {
+                    failed = n.trim().parse::<usize>().ok();
                 }
-                if let (Some(p), Some(f)) = (passed, failed) {
-                    saw_summary = true;
-                    total_passed += p;
-                    total_failed += f;
-                }
+            }
+            if let (Some(p), Some(f)) = (passed, failed) {
+                saw_summary = true;
+                total_passed += p;
+                total_failed += f;
             }
         }
     }
 
-    let total_run = total_passed + total_failed;
-    if saw_summary {
-        if total_run == 0 {
-            return (Outcome::NoTestsMatched, 0);
-        }
-        if total_failed > 0 {
-            return (Outcome::RuntimeFail, total_run);
-        }
-        if code == Some(0) {
-            return (Outcome::Passed, total_run);
-        }
-        return (Outcome::InfraError, total_run);
-    }
-
-    if code != Some(0) {
-        if looks_like_compile_error(text) {
-            return (Outcome::CompileError, 0);
-        }
-        return (Outcome::InfraError, 0);
-    }
-    (Outcome::NoTestsMatched, 0)
+    classify_summary(code, text, saw_summary.then_some((total_passed + total_failed, total_failed)), false, true)
 }
 
 fn parse_nextest_summary(text: &str) -> Option<(usize, usize)> {
@@ -367,6 +345,7 @@ mod tests {
         assert_eq!(classify_nextest_output(Some(101), "error[E0425]: cannot find function `foo`"), (Outcome::CompileError, 0));
         assert_eq!(classify_nextest_output(Some(0), "Summary [ 0.001s] 0 tests run: 0 passed, 0 skipped"), (Outcome::NoTestsMatched, 0));
         assert_eq!(classify_nextest_output(Some(100), "Summary [ 0.012s] 2 tests run: 1 passed, 1 failed"), (Outcome::RuntimeFail, 2));
+        assert_eq!(classify_nextest_output(Some(101), "Summary [ 0.012s] 3 tests run: 3 passed, 0 skipped"), (Outcome::InfraError, 3));
         assert_eq!(classify_nextest_output(Some(0), "Summary [ 0.012s] 3 tests run: 3 passed, 0 skipped"), (Outcome::Passed, 3));
     }
 
@@ -376,6 +355,7 @@ mod tests {
         assert_eq!(classify_cargo_test_output(Some(101), "error[E0425]: cannot find function `foo`"), (Outcome::CompileError, 0));
         assert_eq!(classify_cargo_test_output(Some(0), "test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured"), (Outcome::NoTestsMatched, 0));
         assert_eq!(classify_cargo_test_output(Some(101), "test result: FAILED. 1 passed; 1 failed; 0 ignored"), (Outcome::RuntimeFail, 2));
+        assert_eq!(classify_cargo_test_output(Some(101), "test result: ok. 2 passed; 0 failed; 0 ignored"), (Outcome::InfraError, 2));
         assert_eq!(classify_cargo_test_output(Some(0), "test result: ok. 2 passed; 0 failed; 0 ignored"), (Outcome::Passed, 2));
     }
 }

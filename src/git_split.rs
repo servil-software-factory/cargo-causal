@@ -107,64 +107,22 @@ pub fn analyze_rust_file(src: &str) -> RustLineMap {
         let is_cfg_test = is_cfg_test_attr(trimmed);
         let is_test = is_test_attr(trimmed);
         if is_cfg_test || is_test {
-            let start_line = i; // 0-indexed
-            let start_depth = depth;
-            // Walk forward through stacked attributes & signature to find either `{ ... }` or `;`.
-            let mut j = i;
-            let mut cur_depth = depth;
-            let mut saw_open_brace = false;
-            let mut fn_name: Option<String> = None;
-            let mut mark_test_fn = is_test;
-
-            while j < n {
-                let lt = lines[j].trim();
-                // Inspect item attributes & signature ONLY before the opening `{` so nested
-                // helper `fn`s or `#[test]` items inside a `#[cfg(test)] mod` are NOT attributed
-                // to the outer `mod` span (index_nested_test_fns handles nested `#[test]`s).
-                if !saw_open_brace {
-                    if is_test_attr(lt) {
-                        mark_test_fn = true;
-                    }
-                    if fn_name.is_none()
-                        && let Some(name) = extract_fn_name(lt)
-                    {
-                        fn_name = Some(name);
-                    }
-                }
-                let (min_after_open, delta, had_open) = line_deltas[j];
-                if had_open {
-                    saw_open_brace = true;
-                }
-                let next_depth = cur_depth + delta;
-                if saw_open_brace && next_depth <= start_depth && min_after_open <= start_depth {
-                    cur_depth = next_depth;
-                    j += 1;
-                    break;
-                }
-                if !saw_open_brace && lt.ends_with(';') && !lt.starts_with('#') && !lt.starts_with("//") {
-                    cur_depth = next_depth;
-                    j += 1;
-                    break;
-                }
-                cur_depth = next_depth;
-                j += 1;
-            }
-
-            for k in start_line..j {
+            let span = scan_annotated_item_span(&lines, &line_deltas, i, n, depth, is_test, true);
+            for k in i..span.end {
                 map.test_lines.insert(k + 1);
-                if mark_test_fn && let Some(ref name) = fn_name {
+                if span.mark_test_fn
+                    && let Some(ref name) = span.fn_name
+                {
                     map.test_fn_by_line[k + 1] = Some(name.clone());
                 }
             }
-
             // If this was a `#[cfg(test)] mod ...` block (not a single `#[test] fn`),
             // index individual `#[test] fn` items inside it accurately!
-            if is_cfg_test && !mark_test_fn {
-                index_nested_test_fns(&lines, &line_deltas, start_line, j, &mut map.test_fn_by_line);
+            if is_cfg_test && !span.mark_test_fn {
+                index_nested_test_fns(&lines, &line_deltas, i, span.end, &mut map.test_fn_by_line);
             }
-
-            depth = cur_depth;
-            i = j;
+            depth = span.final_depth;
+            i = span.end;
             continue;
         }
         depth += line_deltas[i].1;
@@ -174,46 +132,72 @@ pub fn analyze_rust_file(src: &str) -> RustLineMap {
     map
 }
 
+struct ItemSpan {
+    end: usize,
+    final_depth: i32,
+    fn_name: Option<String>,
+    mark_test_fn: bool,
+}
+
+/// Walk forward from an annotated item's first attribute line through stacked attributes and
+/// signature until the item terminates at a balanced `{ ... }` block (or `;` when `allow_semicolon`).
+fn scan_annotated_item_span(
+    lines: &[&str],
+    deltas: &[(i32, i32, bool)],
+    start: usize,
+    limit: usize,
+    start_depth: i32,
+    initial_is_test: bool,
+    allow_semicolon: bool,
+) -> ItemSpan {
+    let mut j = start;
+    let mut cur_depth = start_depth;
+    let mut saw_open = false;
+    let mut fn_name = None;
+    let mut mark_test_fn = initial_is_test;
+
+    while j < limit {
+        let lt = lines[j].trim();
+        // Inspect item attributes & signature ONLY before the opening `{` so nested helper `fn`s
+        // or `#[test]` items inside a `#[cfg(test)] mod` are not attributed to the outer `mod`.
+        if !saw_open {
+            if is_test_attr(lt) {
+                mark_test_fn = true;
+            }
+            if fn_name.is_none() {
+                fn_name = extract_fn_name(lt);
+            }
+        }
+        let (min_after_open, delta, had_open) = deltas[j];
+        if had_open {
+            saw_open = true;
+        }
+        let next_depth = cur_depth + delta;
+        if saw_open && next_depth <= start_depth && min_after_open <= start_depth {
+            return ItemSpan { end: j + 1, final_depth: next_depth, fn_name, mark_test_fn };
+        }
+        if allow_semicolon && !saw_open && lt.ends_with(';') && !lt.starts_with('#') && !lt.starts_with("//") {
+            return ItemSpan { end: j + 1, final_depth: next_depth, fn_name, mark_test_fn };
+        }
+        cur_depth = next_depth;
+        j += 1;
+    }
+    ItemSpan { end: j, final_depth: cur_depth, fn_name, mark_test_fn }
+}
+
 fn index_nested_test_fns(lines: &[&str], deltas: &[(i32, i32, bool)], start: usize, end: usize, out: &mut [Option<String>]) {
     let mut i = start;
     let mut depth = 0i32;
     while i < end {
-        let trimmed = lines[i].trim();
-        if is_test_attr(trimmed) {
-            let fn_start = i;
-            let base_depth = depth;
-            let mut j = i;
-            let mut cur_depth = depth;
-            let mut saw_open = false;
-            let mut fn_name = None;
-            while j < end {
-                let lt = lines[j].trim();
-                if !saw_open
-                    && fn_name.is_none()
-                    && let Some(name) = extract_fn_name(lt)
-                {
-                    fn_name = Some(name);
-                }
-                let (min_d, delta, had_open) = deltas[j];
-                if had_open {
-                    saw_open = true;
-                }
-                let next_d = cur_depth + delta;
-                if saw_open && next_d <= base_depth && min_d <= base_depth {
-                    cur_depth = next_d;
-                    j += 1;
-                    break;
-                }
-                cur_depth = next_d;
-                j += 1;
-            }
-            if let Some(name) = fn_name {
-                for k in fn_start..j {
+        if is_test_attr(lines[i].trim()) {
+            let span = scan_annotated_item_span(lines, deltas, i, end, depth, true, false);
+            if let Some(name) = span.fn_name {
+                for k in i..span.end {
                     out[k + 1] = Some(name.clone());
                 }
             }
-            depth = cur_depth;
-            i = j;
+            depth = span.final_depth;
+            i = span.end;
             continue;
         }
         depth += deltas[i].1;
@@ -532,10 +516,8 @@ pub fn split_diff(repo: &Path, base: &str, head: &str) -> Result<SplitResult, St
     let file_diffs = parse_unified_diff(&raw);
 
     let mut test_patch = String::new();
-    let mut affected_set = BTreeSet::new();
     let mut code_files = BTreeSet::new();
     let mut test_files = BTreeSet::new();
-    let mut doctests_touched = false;
     let mut per_manifest: BTreeMap<PathBuf, (BTreeSet<String>, bool)> = BTreeMap::new();
     let mut added_code_lines: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
     let mut code_manifest_dirs: BTreeSet<PathBuf> = BTreeSet::new();
@@ -545,9 +527,7 @@ pub fn split_diff(repo: &Path, base: &str, head: &str) -> Result<SplitResult, St
             continue;
         }
 
-        let base_src = if fd.is_new_file { None } else { git_show_file(repo, base, &fd.path) };
         let head_src = if fd.is_deleted { None } else { git_show_file(repo, head, &fd.path) };
-        let base_map = base_src.as_deref().map(analyze_rust_file).unwrap_or_default();
         let head_map = head_src.as_deref().map(analyze_rust_file).unwrap_or_default();
         let manifest_dir = find_manifest_dir(repo, head, &fd.path);
 
@@ -559,14 +539,12 @@ pub fn split_diff(repo: &Path, base: &str, head: &str) -> Result<SplitResult, St
                 let (_old_lns, new_lns) = hunk_old_and_new_lines(h);
                 for ln in new_lns {
                     if let Some(Some(name)) = head_map.test_fn_by_line.get(ln) {
-                        affected_set.insert(name.clone());
                         entry.0.insert(name.clone());
                     }
                 }
             }
             if fd.is_new_file {
                 for name in head_map.test_fn_by_line.iter().flatten() {
-                    affected_set.insert(name.clone());
                     entry.0.insert(name.clone());
                 }
             }
@@ -574,6 +552,8 @@ pub fn split_diff(repo: &Path, base: &str, head: &str) -> Result<SplitResult, St
         }
 
         // Mixed `src/**` file: classify `-` lines against BASE and `+` lines against HEAD!
+        let base_src = if fd.is_new_file { None } else { git_show_file(repo, base, &fd.path) };
+        let base_map = base_src.as_deref().map(analyze_rust_file).unwrap_or_default();
         let mut test_hunks: Vec<&DiffHunk> = Vec::new();
         let mut has_code_hunk = false;
 
@@ -596,29 +576,22 @@ pub fn split_diff(repo: &Path, base: &str, head: &str) -> Result<SplitResult, St
                 let entry = per_manifest.entry(manifest_dir.clone()).or_default();
                 for ln in &new_lns {
                     if head_map.doctest_lines.contains(ln) {
-                        doctests_touched = true;
                         entry.1 = true;
                     }
                     if let Some(Some(name)) = head_map.test_fn_by_line.get(*ln) {
-                        affected_set.insert(name.clone());
                         entry.0.insert(name.clone());
                     }
                 }
-                for ln in &old_lns {
-                    if base_map.doctest_lines.contains(ln) {
-                        doctests_touched = true;
-                        entry.1 = true;
-                    }
+                if old_lns.iter().any(|ln| base_map.doctest_lines.contains(ln)) {
+                    entry.1 = true;
                 }
             } else {
                 has_code_hunk = true;
                 for ln in &new_lns {
                     if head_map.doctest_lines.contains(ln) {
-                        doctests_touched = true;
                         per_manifest.entry(manifest_dir.clone()).or_default().1 = true;
                     }
                     if let Some(Some(name)) = head_map.test_fn_by_line.get(*ln) {
-                        affected_set.insert(name.clone());
                         per_manifest.entry(manifest_dir.clone()).or_default().0.insert(name.clone());
                     }
                     if !line_is_non_prod(*ln, &head_map, &head_src) {
@@ -630,7 +603,7 @@ pub fn split_diff(repo: &Path, base: &str, head: &str) -> Result<SplitResult, St
 
         if !test_hunks.is_empty() {
             test_files.insert(fd.path.clone());
-            append_file_patch_refs(&mut test_patch, &fd.header_lines, &test_hunks);
+            append_file_patch(&mut test_patch, &fd.header_lines, test_hunks);
         }
         if has_code_hunk {
             code_files.insert(fd.path.clone());
@@ -638,10 +611,16 @@ pub fn split_diff(repo: &Path, base: &str, head: &str) -> Result<SplitResult, St
         }
     }
 
+    let mut affected_set = BTreeSet::new();
+    let mut doctests_touched = false;
     let manifest_targets = per_manifest
         .into_iter()
         .filter(|(_, (tests, doc))| !tests.is_empty() || *doc)
-        .map(|(dir, (tests, doctests))| (dir, ManifestTarget { tests: tests.into_iter().collect(), doctests }))
+        .map(|(dir, (tests, doctests))| {
+            affected_set.extend(tests.iter().cloned());
+            doctests_touched |= doctests;
+            (dir, ManifestTarget { tests: tests.into_iter().collect(), doctests })
+        })
         .collect();
 
     Ok(SplitResult {
@@ -656,12 +635,7 @@ pub fn split_diff(repo: &Path, base: &str, head: &str) -> Result<SplitResult, St
     })
 }
 
-fn append_file_patch(dst: &mut String, headers: &[String], hunks: &[DiffHunk]) {
-    let refs: Vec<&DiffHunk> = hunks.iter().collect();
-    append_file_patch_refs(dst, headers, &refs);
-}
-
-fn append_file_patch_refs(dst: &mut String, headers: &[String], hunks: &[&DiffHunk]) {
+fn append_file_patch<'a>(dst: &mut String, headers: &[String], hunks: impl IntoIterator<Item = &'a DiffHunk>) {
     for h in headers {
         dst.push_str(h);
         dst.push('\n');

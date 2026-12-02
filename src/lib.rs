@@ -81,21 +81,27 @@ pub fn infer_mode(repo: &Path, base: &str, head: &str) -> Result<Mode, String> {
 }
 
 fn extract_causal_trailer(commit_msg: &str) -> Option<Mode> {
-    for line in commit_msg.lines() {
-        let trimmed = line.trim();
-        if trimmed.len() > "causal-mode:".len() && trimmed[.."causal-mode:".len()].eq_ignore_ascii_case("causal-mode:") {
-            let val = trimmed["causal-mode:".len()..].trim();
-            if let Ok(m) = Mode::parse(val) {
-                return Some(m);
-            }
-        }
-    }
-    None
+    commit_msg.lines().find_map(|line| {
+        let (k, v) = line.trim().split_once(':')?;
+        k.trim().eq_ignore_ascii_case("causal-mode").then(|| Mode::parse(v.trim()).ok()).flatten()
+    })
 }
 
 fn tail_snippet(s: &str, max_chars: usize) -> String {
     let chars: Vec<char> = s.chars().collect();
     if chars.len() <= max_chars { s.to_string() } else { chars[chars.len() - max_chars..].iter().collect() }
+}
+
+/// Priority when aggregating non-fatal outcomes across multiple workspace manifests on BASE:
+/// a real runtime failure in any affected crate outranks a compile error in another new crate.
+fn base_outcome_rank(outcome: Outcome) -> u8 {
+    match outcome {
+        Outcome::NoTestsMatched => 0,
+        Outcome::Passed => 1,
+        Outcome::CompileError => 2,
+        Outcome::RuntimeFail => 3,
+        _ => 4,
+    }
 }
 
 fn run_across_manifests(
@@ -112,17 +118,17 @@ fn run_across_manifests(
     }
     let mut total_run = 0usize;
     let mut combined = String::new();
-    let mut saw_runtime_fail = false;
-    let mut saw_compile_error = false;
-    let mut saw_passed = false;
+    let mut best = Outcome::NoTestsMatched;
 
     for (manifest_rel, tgt) in targets {
         let work_dir = if manifest_rel.as_os_str().is_empty() { wt_root.to_path_buf() } else { wt_root.join(manifest_rel) };
         if !work_dir.join("Cargo.toml").exists() {
             // Manifest directory did not exist on BASE (new sub-crate added in HEAD -> CompileError).
-            saw_compile_error = true;
             if require_all_pass {
                 return Ok(RunResult { outcome: Outcome::InfraError, tests_run: total_run, output: format!("missing Cargo.toml in {}", work_dir.display()) });
+            }
+            if base_outcome_rank(Outcome::CompileError) > base_outcome_rank(best) {
+                best = Outcome::CompileError;
             }
             continue;
         }
@@ -135,46 +141,37 @@ fn run_across_manifests(
             combined.push_str(&res.output);
         }
         match res.outcome {
-            Outcome::Passed => saw_passed = true,
-            Outcome::RuntimeFail => {
-                saw_runtime_fail = true;
-                if require_all_pass {
-                    return Ok(RunResult { outcome: Outcome::RuntimeFail, tests_run: total_run, output: combined });
+            Outcome::Passed | Outcome::RuntimeFail | Outcome::CompileError | Outcome::NoTestsMatched => {
+                if require_all_pass && res.outcome != Outcome::Passed {
+                    return Ok(RunResult { outcome: res.outcome, tests_run: total_run, output: combined });
+                }
+                if base_outcome_rank(res.outcome) > base_outcome_rank(best) {
+                    best = res.outcome;
                 }
             }
-            Outcome::CompileError => {
-                saw_compile_error = true;
-                if require_all_pass {
-                    return Ok(RunResult { outcome: Outcome::CompileError, tests_run: total_run, output: combined });
-                }
-            }
-            Outcome::InfraError | Outcome::Timeout => {
-                return Ok(RunResult { outcome: res.outcome, tests_run: total_run, output: combined });
-            }
-            Outcome::NoTestsMatched => {
-                if require_all_pass {
-                    return Ok(RunResult { outcome: Outcome::NoTestsMatched, tests_run: total_run, output: combined });
-                }
-            }
-            other => {
-                return Ok(RunResult { outcome: other, tests_run: total_run, output: combined });
-            }
+            other => return Ok(RunResult { outcome: other, tests_run: total_run, output: combined }),
         }
     }
 
-    let outcome = if require_all_pass {
-        if saw_passed && !saw_runtime_fail && !saw_compile_error && total_run > 0 { Outcome::Passed } else { Outcome::NoTestsMatched }
-    } else if saw_runtime_fail {
-        // If at least one affected crate compiled on BASE and failed at runtime, that IS a true RED witness!
-        Outcome::RuntimeFail
-    } else if saw_compile_error {
-        Outcome::CompileError
-    } else if saw_passed {
-        Outcome::Passed
-    } else {
-        Outcome::NoTestsMatched
-    };
+    let outcome = if require_all_pass { if best == Outcome::Passed && total_run > 0 { Outcome::Passed } else { Outcome::NoTestsMatched } } else { best };
     Ok(RunResult { outcome, tests_run: total_run, output: combined })
+}
+
+fn git_apply(wt: &Path, patch_path: &Path, check_only: bool) -> Result<Result<(), String>, String> {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(wt).env("GIT_TERMINAL_PROMPT", "0").arg("apply");
+    if check_only {
+        cmd.arg("--check");
+    }
+    let out = cmd.arg(patch_path).output().map_err(|e| format!("spawn git apply: {e}"))?;
+    if out.status.success() { Ok(Ok(())) } else { Ok(Err(String::from_utf8_lossy(&out.stderr).trim().to_string())) }
+}
+
+fn finish(mut verdict: Verdict, t0: Instant, ok: bool, reason: impl Into<String>) -> Verdict {
+    verdict.ok = ok;
+    verdict.reason = reason.into();
+    verdict.elapsed_secs = t0.elapsed().as_secs_f64();
+    verdict
 }
 
 /// Execute the deterministic RED->GREEN counterfactual causal check.
@@ -209,27 +206,18 @@ pub fn run_causal_check(cfg: &CheckConfig) -> Result<Verdict, String> {
     if split.test_patch.trim().is_empty() && split.code_files.is_empty() {
         verdict.base_outcome = Outcome::Skipped;
         verdict.head_outcome = Outcome::Skipped;
-        verdict.ok = true;
-        verdict.reason = "No Rust source or test changes in range (docs/manifests/tools-only change).".into();
-        verdict.elapsed_secs = t0.elapsed().as_secs_f64();
-        return Ok(verdict);
+        return Ok(finish(verdict, t0, true, "No Rust source or test changes in range (docs/manifests/tools-only change)."));
     }
 
     if matches!(mode, Mode::Refactor | Mode::Perf) && split.test_patch.trim().is_empty() {
         verdict.base_outcome = Outcome::SkippedNoTestDiff;
         verdict.head_outcome = Outcome::SkippedNoTestDiff;
-        verdict.ok = true;
-        verdict.reason = format!("{mode} commit with no test diff; existing test suite covers invariants.");
-        verdict.elapsed_secs = t0.elapsed().as_secs_f64();
-        return Ok(verdict);
+        return Ok(finish(verdict, t0, true, format!("{mode} commit with no test diff; existing test suite covers invariants.")));
     }
 
     if split.test_patch.trim().is_empty() || (split.affected_tests.is_empty() && !split.doctests_touched) {
         verdict.base_outcome = Outcome::NoTestsMatched;
-        verdict.ok = false;
-        verdict.reason = format!("mode={mode} requires at least one added/modified test or doctest as a causal witness.");
-        verdict.elapsed_secs = t0.elapsed().as_secs_f64();
-        return Ok(verdict);
+        return Ok(finish(verdict, t0, false, format!("mode={mode} requires at least one added/modified test or doctest as a causal witness.")));
     }
 
     let mut scratch = ScratchWorktrees::new(&cfg.repo)?;
@@ -237,34 +225,13 @@ pub fn run_causal_check(cfg: &CheckConfig) -> Result<Verdict, String> {
     let patch_path = scratch.root().join("test.patch");
     fs::write(&patch_path, &split.test_patch).map_err(|e| format!("write test.patch: {e}"))?;
 
-    let apply_check = Command::new("git")
-        .current_dir(&wt_base)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .args(["apply", "--check"])
-        .arg(&patch_path)
-        .output()
-        .map_err(|e| format!("spawn git apply --check: {e}"))?;
-    if !apply_check.status.success() {
+    if let Err(stderr) = git_apply(&wt_base, &patch_path, true)? {
         verdict.base_outcome = Outcome::PatchConflict;
-        verdict.ok = false;
-        verdict.reason = format!("test_diff did not apply cleanly onto {}: {}", cfg.base, String::from_utf8_lossy(&apply_check.stderr).trim());
-        verdict.elapsed_secs = t0.elapsed().as_secs_f64();
-        return Ok(verdict);
+        return Ok(finish(verdict, t0, false, format!("test_diff did not apply cleanly onto {}: {stderr}", cfg.base)));
     }
-
-    let apply_run = Command::new("git")
-        .current_dir(&wt_base)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .arg("apply")
-        .arg(&patch_path)
-        .output()
-        .map_err(|e| format!("spawn git apply: {e}"))?;
-    if !apply_run.status.success() {
+    if let Err(stderr) = git_apply(&wt_base, &patch_path, false)? {
         verdict.base_outcome = Outcome::PatchConflict;
-        verdict.ok = false;
-        verdict.reason = format!("git apply failed on {}: {}", cfg.base, String::from_utf8_lossy(&apply_run.stderr).trim());
-        verdict.elapsed_secs = t0.elapsed().as_secs_f64();
-        return Ok(verdict);
+        return Ok(finish(verdict, t0, false, format!("git apply failed on {}: {stderr}", cfg.base)));
     }
 
     let base_target = cfg.target_dir.join("base");
