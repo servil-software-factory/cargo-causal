@@ -46,6 +46,12 @@ CONTROLS = [
         "let complete = report.is_complete();\n        if !complete {\n            verdict.ok = false;",
         "let complete = report.is_complete();\n        if !complete {\n            verdict.ok = true;",
     ),
+    (
+        "accept-helper-only-test-diff-in-fix-mode",
+        "src/lib.rs",
+        "    if matches!(mode, Mode::Refactor | Mode::Perf) && (split.test_patch.trim().is_empty() || !has_targets) {",
+        "    if split.test_patch.trim().is_empty() || !has_targets {",
+    ),
 ]
 
 

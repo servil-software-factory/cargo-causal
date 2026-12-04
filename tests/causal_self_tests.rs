@@ -337,5 +337,44 @@ mod sub_tests {
         String::from_utf8_lossy(&out12_hit.stderr)
     );
 
+    // 13. Refactor/perf touching a #[cfg(test)] helper (without touching any #[test] fn)
+    //     must pass as SkippedNoTestDiff, while fix/api must still fail closed with NoTestsMatched.
+    git(&repo, &["checkout", "-q", "-b", "case13", &base]);
+    let base_src = fs::read_to_string(repo.join("src/lib.rs")).unwrap();
+    let with_helper = base_src.replace(
+        "#[cfg(test)]\nmod unit {\n    use super::*;\n",
+        "#[cfg(test)]\nmod unit {\n    use super::*;\n\n    fn sample_len() -> usize {\n        legacy_internal() as usize\n    }\n",
+    );
+    fs::write(repo.join("src/lib.rs"), &with_helper).unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "base with cfg(test) helper"]);
+    let helper_base = git(&repo, &["rev-parse", "HEAD"]);
+
+    let refactored = with_helper
+        .replace("pub fn legacy_internal() -> u32 {\n    7\n}", "pub fn renamed_internal() -> u32 {\n    7\n}")
+        .replace("legacy_internal() as usize", "renamed_internal() as usize");
+    fs::write(repo.join("src/lib.rs"), &refactored).unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "refactor helper call\n\nCausal-Mode: refactor"]);
+
+    for mode in ["refactor", "perf"] {
+        let out_ok = run_causal(&repo, &target, &["--base", &helper_base, "--head", "HEAD", "--mode", mode, "--json"]);
+        let s_ok = String::from_utf8_lossy(&out_ok.stdout);
+        assert!(
+            out_ok.status.success() && s_ok.contains("\"base_outcome\": \"SKIPPED_NO_TEST_DIFF\""),
+            "case13 ({mode}) should pass on cfg(test) helper-only diff:\n{s_ok}\n{}",
+            String::from_utf8_lossy(&out_ok.stderr)
+        );
+    }
+    for mode in ["fix", "api"] {
+        let out_fail = run_causal(&repo, &target, &["--base", &helper_base, "--head", "HEAD", "--mode", mode, "--json"]);
+        let s_fail = String::from_utf8_lossy(&out_fail.stdout);
+        assert!(
+            !out_fail.status.success() && s_fail.contains("\"base_outcome\": \"NO_TESTS_MATCHED\""),
+            "case13 ({mode}) must fail closed on cfg(test) helper-only diff:\n{s_fail}\n{}",
+            String::from_utf8_lossy(&out_fail.stderr)
+        );
+    }
+
     let _ = fs::remove_dir_all(&root);
 }

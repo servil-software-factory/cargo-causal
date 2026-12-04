@@ -209,13 +209,15 @@ pub fn run_causal_check(cfg: &CheckConfig) -> Result<Verdict, String> {
         return Ok(finish(verdict, t0, true, "No Rust source or test changes in range (docs/manifests/tools-only change)."));
     }
 
-    if matches!(mode, Mode::Refactor | Mode::Perf) && split.test_patch.trim().is_empty() {
+    let has_targets = !split.affected_tests.is_empty() || split.doctests_touched;
+    if matches!(mode, Mode::Refactor | Mode::Perf) && (split.test_patch.trim().is_empty() || !has_targets) {
         verdict.base_outcome = Outcome::SkippedNoTestDiff;
         verdict.head_outcome = Outcome::SkippedNoTestDiff;
-        return Ok(finish(verdict, t0, true, format!("{mode} commit with no test diff; existing test suite covers invariants.")));
+        let detail = if split.test_patch.trim().is_empty() { "no test diff" } else { "test helper/fixture diff only (no named #[test] or doctest target)" };
+        return Ok(finish(verdict, t0, true, format!("{mode} commit with {detail}; existing test suite covers invariants.")));
     }
 
-    if split.test_patch.trim().is_empty() || (split.affected_tests.is_empty() && !split.doctests_touched) {
+    if split.test_patch.trim().is_empty() || !has_targets {
         verdict.base_outcome = Outcome::NoTestsMatched;
         return Ok(finish(verdict, t0, false, format!("mode={mode} requires at least one added/modified test or doctest as a causal witness.")));
     }
