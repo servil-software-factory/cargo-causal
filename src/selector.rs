@@ -97,6 +97,35 @@ fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<(Option<i32>
     Ok((code, combined, timed_out))
 }
 
+pub(crate) fn cargo_cmd(work_dir: &Path, target_dir: &Path, locked: bool, args: &[&str]) -> Command {
+    let mut cmd = Command::new("cargo");
+    cmd.current_dir(work_dir).env("CARGO_TARGET_DIR", target_dir).args(args);
+    if locked {
+        cmd.arg("--locked");
+    }
+    cmd
+}
+
+fn run_step(
+    cmd: &mut Command,
+    timeout: Duration,
+    classify: fn(Option<i32>, &str) -> (Outcome, usize),
+    combined: &mut String,
+    total_run: &mut usize,
+) -> Result<Outcome, String> {
+    let (code, text, timed_out) = run_with_timeout(cmd, timeout)?;
+    if !combined.is_empty() {
+        combined.push('\n');
+    }
+    combined.push_str(&text);
+    if timed_out {
+        return Ok(Outcome::Timeout);
+    }
+    let (outcome, ran) = classify(code, &text);
+    *total_run += ran;
+    Ok(outcome)
+}
+
 /// Resolve exact full test paths via `cargo test -- --list` whose leaf equals
 /// one of `test_names` (so `cargo test -- --exact <path>` never substring-matches
 /// unrelated tests and properly handles module-qualified paths like `unit::foo`).
@@ -107,11 +136,7 @@ fn resolve_cargo_test_exact_paths(
     locked: bool,
     timeout: Duration,
 ) -> Result<Result<Vec<String>, (Outcome, String)>, String> {
-    let mut cmd = Command::new("cargo");
-    cmd.current_dir(work_dir).env("CARGO_TARGET_DIR", target_dir).args(["test", "--color", "never"]);
-    if locked {
-        cmd.arg("--locked");
-    }
+    let mut cmd = cargo_cmd(work_dir, target_dir, locked, &["test", "--color", "never"]);
     cmd.args(["--", "--list"]);
 
     let (code, text, timed_out) = run_with_timeout(&mut cmd, timeout)?;
@@ -146,10 +171,6 @@ pub fn run_targeted(
     locked: bool,
     timeout: Duration,
 ) -> Result<RunResult, String> {
-    if test_names.is_empty() && !run_doctests {
-        return Ok(RunResult { outcome: Outcome::NoTestsMatched, tests_run: 0, output: String::new() });
-    }
-
     let mut combined = String::new();
     let mut total_run = 0usize;
 
@@ -158,19 +179,9 @@ pub fn run_targeted(
             RunnerKind::Nextest => {
                 // Match both top-level `foo` and module-qualified `mod::foo` exactly (never substring-matching `foo_bar`).
                 let expr = test_names.iter().map(|n| format!("test(/(^|::){n}$/)")).collect::<Vec<_>>().join(" | ");
-                let mut cmd = Command::new("cargo");
-                cmd.current_dir(work_dir).env("CARGO_TARGET_DIR", target_dir).args(["nextest", "run", "--color", "never", "--no-fail-fast"]);
-                if locked {
-                    cmd.arg("--locked");
-                }
+                let mut cmd = cargo_cmd(work_dir, target_dir, locked, &["nextest", "run", "--color", "never", "--no-fail-fast"]);
                 cmd.args(["-E", &expr]);
-                let (code, text, timed_out) = run_with_timeout(&mut cmd, timeout)?;
-                combined.push_str(&text);
-                if timed_out {
-                    return Ok(RunResult { outcome: Outcome::Timeout, tests_run: total_run, output: combined });
-                }
-                let (step_outcome, ran) = classify_nextest_output(code, &text);
-                total_run += ran;
+                let step_outcome = run_step(&mut cmd, timeout, classify_nextest_output, &mut combined, &mut total_run)?;
                 if step_outcome != Outcome::Passed {
                     return Ok(RunResult { outcome: step_outcome, tests_run: total_run, output: combined });
                 }
@@ -188,23 +199,9 @@ pub fn run_targeted(
                 }
                 let mut saw_runtime_fail = false;
                 for exact_path in &exact_paths {
-                    let mut cmd = Command::new("cargo");
-                    cmd.current_dir(work_dir).env("CARGO_TARGET_DIR", target_dir).args(["test", "--color", "never", "--no-fail-fast"]);
-                    if locked {
-                        cmd.arg("--locked");
-                    }
+                    let mut cmd = cargo_cmd(work_dir, target_dir, locked, &["test", "--color", "never", "--no-fail-fast"]);
                     cmd.args(["--", "--exact", exact_path]);
-                    let (code, text, timed_out) = run_with_timeout(&mut cmd, timeout)?;
-                    if !combined.is_empty() {
-                        combined.push('\n');
-                    }
-                    combined.push_str(&text);
-                    if timed_out {
-                        return Ok(RunResult { outcome: Outcome::Timeout, tests_run: total_run, output: combined });
-                    }
-                    let (step_outcome, ran) = classify_cargo_test_output(code, &text);
-                    total_run += ran;
-                    match step_outcome {
+                    match run_step(&mut cmd, timeout, classify_cargo_test_output, &mut combined, &mut total_run)? {
                         Outcome::Passed => {}
                         Outcome::RuntimeFail => saw_runtime_fail = true,
                         other => return Ok(RunResult { outcome: other, tests_run: total_run, output: combined }),
@@ -218,22 +215,8 @@ pub fn run_targeted(
     }
 
     if run_doctests {
-        let mut cmd = Command::new("cargo");
-        cmd.current_dir(work_dir).env("CARGO_TARGET_DIR", target_dir).args(["test", "--doc", "--color", "never"]);
-        if locked {
-            cmd.arg("--locked");
-        }
-        let (code, text, timed_out) = run_with_timeout(&mut cmd, timeout)?;
-        if !combined.is_empty() {
-            combined.push('\n');
-        }
-        combined.push_str(&text);
-        if timed_out {
-            return Ok(RunResult { outcome: Outcome::Timeout, tests_run: total_run, output: combined });
-        }
-
-        let (doc_outcome, doc_ran) = classify_cargo_test_output(code, &text);
-        total_run += doc_ran;
+        let mut cmd = cargo_cmd(work_dir, target_dir, locked, &["test", "--doc", "--color", "never"]);
+        let doc_outcome = run_step(&mut cmd, timeout, classify_cargo_test_output, &mut combined, &mut total_run)?;
         if doc_outcome != Outcome::Passed {
             return Ok(RunResult { outcome: doc_outcome, tests_run: total_run, output: combined });
         }

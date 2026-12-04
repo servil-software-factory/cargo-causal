@@ -64,8 +64,16 @@ pub struct RustLineMap {
     pub doc_comment_lines: HashSet<usize>,
     /// 1-indexed line numbers inside doc-comment code fences (`/// ```...` or `//! ```...`).
     pub doctest_lines: HashSet<usize>,
+    /// 1-indexed line numbers containing only whitespace.
+    blank_lines: HashSet<usize>,
     /// Map from 1-indexed line number to enclosing `#[test]` function name (if any).
     pub test_fn_by_line: Vec<Option<String>>,
+}
+
+impl RustLineMap {
+    fn is_non_prod(&self, ln: usize) -> bool {
+        self.test_lines.contains(&ln) || self.doc_comment_lines.contains(&ln) || self.blank_lines.contains(&ln)
+    }
 }
 
 /// Scan a Rust file with string/char/raw-string/comment-aware brace tracking
@@ -73,14 +81,22 @@ pub struct RustLineMap {
 pub fn analyze_rust_file(src: &str) -> RustLineMap {
     let lines: Vec<&str> = src.lines().collect();
     let n = lines.len();
-    let mut map =
-        RustLineMap { test_lines: HashSet::new(), doc_comment_lines: HashSet::new(), doctest_lines: HashSet::new(), test_fn_by_line: vec![None; n + 1] };
+    let mut map = RustLineMap {
+        test_lines: HashSet::new(),
+        doc_comment_lines: HashSet::new(),
+        doctest_lines: HashSet::new(),
+        blank_lines: HashSet::new(),
+        test_fn_by_line: vec![None; n + 1],
+    };
 
-    // Pass 1: Detect doc-comment lines and doc-comment code fences (`///` or `//!`).
+    // Pass 1: Detect blank lines, doc-comment lines, and doc-comment code fences (`///` or `//!`).
     let mut in_doc_fence = false;
     for (idx, line) in lines.iter().enumerate() {
         let ln = idx + 1;
         let trimmed = line.trim_start();
+        if trimmed.is_empty() {
+            map.blank_lines.insert(ln);
+        }
         let doc_body = trimmed.strip_prefix("///").or_else(|| trimmed.strip_prefix("//!"));
         if let Some(body) = doc_body {
             map.doc_comment_lines.insert(ln);
@@ -391,34 +407,21 @@ fn git_show_file(repo: &Path, rev: &str, rel_path: &str) -> Option<String> {
 }
 
 fn parse_unified_diff(raw: &str) -> Vec<FileDiff> {
-    let mut files = Vec::new();
-    let mut cur_file: Option<FileDiff> = None;
-    let mut cur_hunk: Option<DiffHunk> = None;
+    let mut files: Vec<FileDiff> = Vec::new();
 
     for line in raw.lines() {
         if let Some(rest) = line.strip_prefix("diff --git ") {
-            if let Some(mut f) = cur_file.take() {
-                if let Some(h) = cur_hunk.take() {
-                    f.hunks.push(h);
-                }
-                files.push(f);
-            }
             let b_path = rest.rsplit(" b/").next().unwrap_or("").to_string();
-            cur_file = Some(FileDiff { path: b_path, header_lines: vec![line.to_string()], hunks: Vec::new(), is_new_file: false, is_deleted: false });
+            files.push(FileDiff { path: b_path, header_lines: vec![line.to_string()], hunks: Vec::new(), is_new_file: false, is_deleted: false });
             continue;
         }
-
-        let Some(ref mut f) = cur_file else {
+        let Some(f) = files.last_mut() else {
             continue;
         };
-
         if line.starts_with("@@ ") {
-            if let Some(h) = cur_hunk.take() {
-                f.hunks.push(h);
-            }
             let (old_start, old_count, new_start, new_count) = parse_hunk_ranges(line);
-            cur_hunk = Some(DiffHunk { header: line.to_string(), lines: Vec::new(), old_start, old_count, new_start, new_count });
-        } else if let Some(ref mut h) = cur_hunk {
+            f.hunks.push(DiffHunk { header: line.to_string(), lines: Vec::new(), old_start, old_count, new_start, new_count });
+        } else if let Some(h) = f.hunks.last_mut() {
             h.lines.push(line.to_string());
         } else {
             if line.starts_with("new file mode ") {
@@ -430,13 +433,6 @@ fn parse_unified_diff(raw: &str) -> Vec<FileDiff> {
             }
             f.header_lines.push(line.to_string());
         }
-    }
-
-    if let Some(mut f) = cur_file.take() {
-        if let Some(h) = cur_hunk.take() {
-            f.hunks.push(h);
-        }
-        files.push(f);
     }
     files
 }
@@ -552,52 +548,37 @@ pub fn split_diff(repo: &Path, base: &str, head: &str) -> Result<SplitResult, St
         }
 
         // Mixed `src/**` file: classify `-` lines against BASE and `+` lines against HEAD!
-        let base_src = if fd.is_new_file { None } else { git_show_file(repo, base, &fd.path) };
-        let base_map = base_src.as_deref().map(analyze_rust_file).unwrap_or_default();
+        let base_map = if fd.is_new_file { None } else { git_show_file(repo, base, &fd.path) }.as_deref().map(analyze_rust_file).unwrap_or_default();
         let mut test_hunks: Vec<&DiffHunk> = Vec::new();
         let mut has_code_hunk = false;
-
-        let line_is_non_prod = |ln: usize, map: &RustLineMap, src: &Option<String>| {
-            map.test_lines.contains(&ln)
-                || map.doc_comment_lines.contains(&ln)
-                || src.as_deref().and_then(|s| s.lines().nth(ln.saturating_sub(1))).is_some_and(|l| l.trim().is_empty())
-        };
 
         for h in &fd.hunks {
             let (old_lns, new_lns) = hunk_old_and_new_lines(h);
             let touches_test_or_doctest = old_lns.iter().any(|ln| base_map.test_lines.contains(ln) || base_map.doctest_lines.contains(ln))
                 || new_lns.iter().any(|ln| head_map.test_lines.contains(ln) || head_map.doctest_lines.contains(ln));
             let all_non_prod = (!old_lns.is_empty() || !new_lns.is_empty())
-                && old_lns.iter().all(|ln| line_is_non_prod(*ln, &base_map, &base_src))
-                && new_lns.iter().all(|ln| line_is_non_prod(*ln, &head_map, &head_src));
+                && old_lns.iter().all(|ln| base_map.is_non_prod(*ln))
+                && new_lns.iter().all(|ln| head_map.is_non_prod(*ln));
+            let test_only = touches_test_or_doctest && all_non_prod;
 
-            if touches_test_or_doctest && all_non_prod {
-                test_hunks.push(h);
-                let entry = per_manifest.entry(manifest_dir.clone()).or_default();
-                for ln in &new_lns {
-                    if head_map.doctest_lines.contains(ln) {
-                        entry.1 = true;
-                    }
-                    if let Some(Some(name)) = head_map.test_fn_by_line.get(*ln) {
-                        entry.0.insert(name.clone());
-                    }
+            for ln in &new_lns {
+                if head_map.doctest_lines.contains(ln) {
+                    per_manifest.entry(manifest_dir.clone()).or_default().1 = true;
                 }
+                if let Some(Some(name)) = head_map.test_fn_by_line.get(*ln) {
+                    per_manifest.entry(manifest_dir.clone()).or_default().0.insert(name.clone());
+                }
+                if !test_only && !head_map.is_non_prod(*ln) {
+                    added_code_lines.entry(fd.path.clone()).or_default().insert(*ln);
+                }
+            }
+            if test_only {
+                test_hunks.push(h);
                 if old_lns.iter().any(|ln| base_map.doctest_lines.contains(ln)) {
-                    entry.1 = true;
+                    per_manifest.entry(manifest_dir.clone()).or_default().1 = true;
                 }
             } else {
                 has_code_hunk = true;
-                for ln in &new_lns {
-                    if head_map.doctest_lines.contains(ln) {
-                        per_manifest.entry(manifest_dir.clone()).or_default().1 = true;
-                    }
-                    if let Some(Some(name)) = head_map.test_fn_by_line.get(*ln) {
-                        per_manifest.entry(manifest_dir.clone()).or_default().0.insert(name.clone());
-                    }
-                    if !line_is_non_prod(*ln, &head_map, &head_src) {
-                        added_code_lines.entry(fd.path.clone()).or_default().insert(*ln);
-                    }
-                }
             }
         }
 

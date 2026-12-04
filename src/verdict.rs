@@ -124,30 +124,30 @@ impl Verdict {
 
     /// Format strict JSON without third-party dependencies.
     pub fn to_json(&self) -> String {
-        let mut out = String::with_capacity(512);
-        out.push_str("{\n");
-        push_kv_str(&mut out, "mode", self.mode.as_str(), true);
-        push_kv_str(&mut out, "base", &self.base, true);
-        push_kv_str(&mut out, "head", &self.head, true);
-        push_kv_str(&mut out, "runner", &self.runner, true);
-        push_kv_str_list(&mut out, "affected_tests", &self.affected_tests, true);
-        push_kv_bool(&mut out, "doctests_touched", self.doctests_touched, true);
-        push_kv_str_list(&mut out, "code_files_touched", &self.code_files_touched, true);
-        push_kv_str_list(&mut out, "test_files_touched", &self.test_files_touched, true);
-        push_kv_str(&mut out, "base_outcome", self.base_outcome.as_str(), true);
-        push_kv_str(&mut out, "head_outcome", self.head_outcome.as_str(), true);
-        push_kv_num(&mut out, "base_tests_run", &self.base_tests_run.to_string(), true);
-        push_kv_num(&mut out, "head_tests_run", &self.head_tests_run.to_string(), true);
+        let mut fields: Vec<(&str, String)> = vec![
+            ("mode", json_escape(self.mode.as_str())),
+            ("base", json_escape(&self.base)),
+            ("head", json_escape(&self.head)),
+            ("runner", json_escape(&self.runner)),
+            ("affected_tests", json_str_list(&self.affected_tests)),
+            ("doctests_touched", self.doctests_touched.to_string()),
+            ("code_files_touched", json_str_list(&self.code_files_touched)),
+            ("test_files_touched", json_str_list(&self.test_files_touched)),
+            ("base_outcome", json_escape(self.base_outcome.as_str())),
+            ("head_outcome", json_escape(self.head_outcome.as_str())),
+            ("base_tests_run", self.base_tests_run.to_string()),
+            ("head_tests_run", self.head_tests_run.to_string()),
+        ];
         if let Some(cov) = &self.coverage {
-            push_kv_num(&mut out, "coverage_instrumented_lines", &cov.instrumented_lines.to_string(), true);
-            push_kv_num(&mut out, "coverage_covered_lines", &cov.covered_lines.to_string(), true);
-            push_kv_str_list(&mut out, "coverage_uncovered", &cov.uncovered, true);
+            fields.push(("coverage_instrumented_lines", cov.instrumented_lines.to_string()));
+            fields.push(("coverage_covered_lines", cov.covered_lines.to_string()));
+            fields.push(("coverage_uncovered", json_str_list(&cov.uncovered)));
         }
-        push_kv_bool(&mut out, "ok", self.ok, true);
-        push_kv_str(&mut out, "reason", &self.reason, true);
-        push_kv_num(&mut out, "elapsed_s", &format!("{:.2}", self.elapsed_secs), false);
-        out.push_str("}\n");
-        out
+        fields.push(("ok", self.ok.to_string()));
+        fields.push(("reason", json_escape(&self.reason)));
+        fields.push(("elapsed_s", format!("{:.2}", self.elapsed_secs)));
+        let body = fields.into_iter().map(|(k, v)| format!("  {}: {v}", json_escape(k))).collect::<Vec<_>>().join(",\n");
+        format!("{{\n{body}\n}}\n")
     }
 
     /// Format a compact Markdown table suitable for `$GITHUB_STEP_SUMMARY`.
@@ -228,54 +228,9 @@ fn json_escape(s: &str) -> String {
     out
 }
 
-fn push_kv_str(out: &mut String, k: &str, v: &str, comma: bool) {
-    out.push_str("  ");
-    out.push_str(&json_escape(k));
-    out.push_str(": ");
-    out.push_str(&json_escape(v));
-    if comma {
-        out.push(',');
-    }
-    out.push('\n');
-}
-
-fn push_kv_bool(out: &mut String, k: &str, v: bool, comma: bool) {
-    out.push_str("  ");
-    out.push_str(&json_escape(k));
-    out.push_str(": ");
-    out.push_str(if v { "true" } else { "false" });
-    if comma {
-        out.push(',');
-    }
-    out.push('\n');
-}
-
-fn push_kv_num(out: &mut String, k: &str, v: &str, comma: bool) {
-    out.push_str("  ");
-    out.push_str(&json_escape(k));
-    out.push_str(": ");
-    out.push_str(v);
-    if comma {
-        out.push(',');
-    }
-    out.push('\n');
-}
-
-fn push_kv_str_list(out: &mut String, k: &str, items: &[String], comma: bool) {
-    out.push_str("  ");
-    out.push_str(&json_escape(k));
-    out.push_str(": [");
-    for (idx, item) in items.iter().enumerate() {
-        if idx > 0 {
-            out.push_str(", ");
-        }
-        out.push_str(&json_escape(item));
-    }
-    out.push(']');
-    if comma {
-        out.push(',');
-    }
-    out.push('\n');
+fn json_str_list(items: &[String]) -> String {
+    let inner = items.iter().map(|s| json_escape(s)).collect::<Vec<_>>().join(", ");
+    format!("[{inner}]")
 }
 
 #[cfg(test)]

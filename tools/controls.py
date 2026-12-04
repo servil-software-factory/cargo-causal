@@ -13,8 +13,8 @@ CONTROLS = [
     (
         "accept-already-passed-as-ok",
         "src/lib.rs",
-        "Outcome::Passed => {\n                    verdict.ok = false;\n                    verdict.reason = format!(\n                        \"No causal witness: affected test(s)",
-        "Outcome::Passed => {\n                    verdict.ok = true;\n                    verdict.reason = format!(\n                        \"No causal witness: affected test(s)",
+        "            (Mode::Fix, Outcome::Passed) => (\n                false,\n                format!(\n                    \"No causal witness: affected test(s)",
+        "            (Mode::Fix, Outcome::Passed) => (\n                true,\n                format!(\n                    \"No causal witness: affected test(s)",
     ),
     (
         "misclassify-infra-error-as-runtime-fail",
@@ -31,8 +31,8 @@ CONTROLS = [
     (
         "ignore-compile-error-in-fix-mode",
         "src/lib.rs",
-        "Outcome::CompileError => {\n                    verdict.ok = false;",
-        "Outcome::CompileError => {\n                    verdict.ok = true;",
+        "            (Mode::Fix, Outcome::CompileError) => (\n                false,",
+        "            (Mode::Fix, Outcome::CompileError) => (\n                true,",
     ),
     (
         "skip-doctest-detection",

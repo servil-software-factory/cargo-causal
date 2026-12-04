@@ -59,25 +59,17 @@ pub fn infer_mode(repo: &Path, base: &str, head: &str) -> Result<Mode, String> {
         return Err(format!("git log {base}..{head} failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
     }
     let raw = String::from_utf8_lossy(&out.stdout);
-    let commits: Vec<&str> = raw.split('\0').filter(|c| !c.trim().is_empty()).collect();
-    if commits.is_empty() {
-        let single = Command::new("git")
-            .current_dir(repo)
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .args(["log", "-1", "--format=%B", head])
-            .output()
-            .map_err(|e| format!("spawn git log -1: {e}"))?;
-        let msg = String::from_utf8_lossy(&single.stdout);
-        return Ok(extract_causal_trailer(&msg).unwrap_or(Mode::Fix));
+    if let Some(strictest) = raw.split('\0').filter(|c| !c.trim().is_empty()).map(|msg| extract_causal_trailer(msg).unwrap_or(Mode::Fix)).max() {
+        return Ok(strictest);
     }
-    let mut strictest = Mode::Refactor;
-    for msg in commits {
-        let m = extract_causal_trailer(msg).unwrap_or(Mode::Fix);
-        if m > strictest {
-            strictest = m;
-        }
-    }
-    Ok(strictest)
+    let single = Command::new("git")
+        .current_dir(repo)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args(["log", "-1", "--format=%B", head])
+        .output()
+        .map_err(|e| format!("spawn git log -1: {e}"))?;
+    let msg = String::from_utf8_lossy(&single.stdout);
+    Ok(extract_causal_trailer(&msg).unwrap_or(Mode::Fix))
 }
 
 fn extract_causal_trailer(commit_msg: &str) -> Option<Mode> {
@@ -113,9 +105,6 @@ fn run_across_manifests(
     timeout: Duration,
     require_all_pass: bool,
 ) -> Result<RunResult, String> {
-    if targets.is_empty() {
-        return Ok(RunResult { outcome: Outcome::NoTestsMatched, tests_run: 0, output: String::new() });
-    }
     let mut total_run = 0usize;
     let mut combined = String::new();
     let mut best = Outcome::NoTestsMatched;
@@ -157,13 +146,14 @@ fn run_across_manifests(
     Ok(RunResult { outcome, tests_run: total_run, output: combined })
 }
 
-fn git_apply(wt: &Path, patch_path: &Path, check_only: bool) -> Result<Result<(), String>, String> {
-    let mut cmd = Command::new("git");
-    cmd.current_dir(wt).env("GIT_TERMINAL_PROMPT", "0").arg("apply");
-    if check_only {
-        cmd.arg("--check");
-    }
-    let out = cmd.arg(patch_path).output().map_err(|e| format!("spawn git apply: {e}"))?;
+fn git_apply(wt: &Path, patch_path: &Path) -> Result<Result<(), String>, String> {
+    let out = Command::new("git")
+        .current_dir(wt)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .arg("apply")
+        .arg(patch_path)
+        .output()
+        .map_err(|e| format!("spawn git apply: {e}"))?;
     if out.status.success() { Ok(Ok(())) } else { Ok(Err(String::from_utf8_lossy(&out.stderr).trim().to_string())) }
 }
 
@@ -227,13 +217,9 @@ pub fn run_causal_check(cfg: &CheckConfig) -> Result<Verdict, String> {
     let patch_path = scratch.root().join("test.patch");
     fs::write(&patch_path, &split.test_patch).map_err(|e| format!("write test.patch: {e}"))?;
 
-    if let Err(stderr) = git_apply(&wt_base, &patch_path, true)? {
+    if let Err(stderr) = git_apply(&wt_base, &patch_path)? {
         verdict.base_outcome = Outcome::PatchConflict;
         return Ok(finish(verdict, t0, false, format!("test_diff did not apply cleanly onto {}: {stderr}", cfg.base)));
-    }
-    if let Err(stderr) = git_apply(&wt_base, &patch_path, false)? {
-        verdict.base_outcome = Outcome::PatchConflict;
-        return Ok(finish(verdict, t0, false, format!("git apply failed on {}: {stderr}", cfg.base)));
     }
 
     let base_target = cfg.target_dir.join("base");
@@ -247,85 +233,70 @@ pub fn run_causal_check(cfg: &CheckConfig) -> Result<Verdict, String> {
     verdict.head_outcome = head_res.outcome;
     verdict.head_tests_run = head_res.tests_run;
 
-    if head_res.outcome != Outcome::Passed || head_res.tests_run < 1 {
-        verdict.ok = false;
-        verdict.reason = format!(
-            "affected tests did not pass on {} (outcome={}, ran={}).\n{}",
-            cfg.head,
-            head_res.outcome,
-            head_res.tests_run,
-            tail_snippet(&head_res.output, 1000)
-        );
+    let (ok, reason) = if head_res.outcome != Outcome::Passed || head_res.tests_run < 1 {
+        (
+            false,
+            format!(
+                "affected tests did not pass on {} (outcome={}, ran={}).\n{}",
+                cfg.head,
+                head_res.outcome,
+                head_res.tests_run,
+                tail_snippet(&head_res.output, 1000)
+            ),
+        )
     } else {
-        match mode {
-            Mode::Fix => match base_res.outcome {
-                Outcome::RuntimeFail => {
-                    verdict.ok = true;
-                    verdict.reason = format!(
-                        "Causal RED->GREEN confirmed ({} test(s) failed at runtime on {} and {} passed on {}).",
-                        base_res.tests_run, cfg.base, head_res.tests_run, cfg.head
-                    );
-                }
-                Outcome::Passed => {
-                    verdict.ok = false;
-                    verdict.reason = format!(
-                        "No causal witness: affected test(s) {:?} ALREADY PASSED on {}! Add a test that fails on BASE before landing.",
-                        split.affected_tests, cfg.base
-                    );
-                }
-                Outcome::CompileError => {
-                    verdict.ok = false;
-                    verdict.reason = format!(
-                        "BASE + test_diff failed to compile (not a semantic RED witness). Test through the existing public API, or declare Causal-Mode: api if adding new public symbols.\n{}",
-                        tail_snippet(&base_res.output, 800)
-                    );
-                }
-                Outcome::InfraError => {
-                    verdict.ok = false;
-                    verdict.reason = format!(
-                        "BASE + test_diff hit an infrastructure error before running targeted tests (not a semantic RED witness).\n{}",
-                        tail_snippet(&base_res.output, 800)
-                    );
-                }
-                other => {
-                    verdict.ok = false;
-                    verdict.reason = format!("BASE + test_diff did not produce a runtime failure witness (outcome={other}).");
-                }
-            },
-            Mode::Api => match base_res.outcome {
-                Outcome::RuntimeFail => {
-                    verdict.ok = true;
-                    verdict.reason =
-                        format!("Causal RED->GREEN confirmed for api commit ({} ran on BASE, {} passed on HEAD).", base_res.tests_run, head_res.tests_run);
-                }
-                Outcome::CompileError => {
-                    verdict.ok = true;
-                    verdict.reason = format!(
-                        "New API verified (BASE+test_diff compile-gated as expected; {} test(s) passed on {}). Pair with diff coverage and semantic fault planting.",
-                        head_res.tests_run, cfg.head
-                    );
-                }
-                Outcome::Passed => {
-                    verdict.ok = false;
-                    verdict.reason = format!("No causal witness: api commit's tests {:?} ALREADY PASSED on {}!", split.affected_tests, cfg.base);
-                }
-                other => {
-                    verdict.ok = false;
-                    verdict.reason = format!("Unexpected BASE outcome for api commit: {other}.");
-                }
-            },
-            Mode::Perf | Mode::Refactor => match base_res.outcome {
-                Outcome::RuntimeFail | Outcome::Passed => {
-                    verdict.ok = true;
-                    verdict.reason = format!("{mode} commit verified (base={}, head=PASSED, ran={}).", base_res.outcome, head_res.tests_run);
-                }
-                other => {
-                    verdict.ok = false;
-                    verdict.reason = format!("Unexpected BASE outcome for {mode} commit: {other}.");
-                }
-            },
+        match (mode, base_res.outcome) {
+            (Mode::Fix, Outcome::RuntimeFail) => (
+                true,
+                format!(
+                    "Causal RED->GREEN confirmed ({} test(s) failed at runtime on {} and {} passed on {}).",
+                    base_res.tests_run, cfg.base, head_res.tests_run, cfg.head
+                ),
+            ),
+            (Mode::Fix, Outcome::Passed) => (
+                false,
+                format!(
+                    "No causal witness: affected test(s) {:?} ALREADY PASSED on {}! Add a test that fails on BASE before landing.",
+                    split.affected_tests, cfg.base
+                ),
+            ),
+            (Mode::Fix, Outcome::CompileError) => (
+                false,
+                format!(
+                    "BASE + test_diff failed to compile (not a semantic RED witness). Test through the existing public API, or declare Causal-Mode: api if adding new public symbols.\n{}",
+                    tail_snippet(&base_res.output, 800)
+                ),
+            ),
+            (Mode::Fix, Outcome::InfraError) => (
+                false,
+                format!(
+                    "BASE + test_diff hit an infrastructure error before running targeted tests (not a semantic RED witness).\n{}",
+                    tail_snippet(&base_res.output, 800)
+                ),
+            ),
+            (Mode::Fix, other) => (false, format!("BASE + test_diff did not produce a runtime failure witness (outcome={other}).")),
+            (Mode::Api, Outcome::RuntimeFail) => {
+                (true, format!("Causal RED->GREEN confirmed for api commit ({} ran on BASE, {} passed on HEAD).", base_res.tests_run, head_res.tests_run))
+            }
+            (Mode::Api, Outcome::CompileError) => (
+                true,
+                format!(
+                    "New API verified (BASE+test_diff compile-gated as expected; {} test(s) passed on {}). Pair with diff coverage and semantic fault planting.",
+                    head_res.tests_run, cfg.head
+                ),
+            ),
+            (Mode::Api, Outcome::Passed) => {
+                (false, format!("No causal witness: api commit's tests {:?} ALREADY PASSED on {}!", split.affected_tests, cfg.base))
+            }
+            (Mode::Api, other) => (false, format!("Unexpected BASE outcome for api commit: {other}.")),
+            (Mode::Perf | Mode::Refactor, Outcome::RuntimeFail | Outcome::Passed) => {
+                (true, format!("{mode} commit verified (base={}, head=PASSED, ran={}).", base_res.outcome, head_res.tests_run))
+            }
+            (Mode::Perf | Mode::Refactor, other) => (false, format!("Unexpected BASE outcome for {mode} commit: {other}.")),
         }
-    }
+    };
+    verdict.ok = ok;
+    verdict.reason = reason;
 
     if verdict.ok && (cfg.coverage || cfg.lcov_file.is_some()) && !split.added_code_lines.is_empty() {
         let lcov_text = if let Some(ref path) = cfg.lcov_file {

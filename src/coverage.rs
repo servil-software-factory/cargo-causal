@@ -106,7 +106,6 @@ pub fn evaluate_diff_coverage(
     }
 
     let mut instrumented_lines = 0usize;
-    let mut covered_lines = 0usize;
     let mut uncovered = Vec::new();
 
     for (rel_path, lines) in added_code_lines {
@@ -132,15 +131,14 @@ pub fn evaluate_diff_coverage(
         for &ln in lines {
             if let Some(&hits) = hits_map.get(&ln) {
                 instrumented_lines += 1;
-                if hits > 0 {
-                    covered_lines += 1;
-                } else {
+                if hits == 0 {
                     uncovered.push(format!("{norm_rel}:{ln}"));
                 }
             }
         }
     }
 
+    let covered_lines = instrumented_lines - uncovered.len();
     Ok(DiffCoverageReport { instrumented_lines, covered_lines, uncovered })
 }
 
@@ -162,15 +160,10 @@ pub fn collect_lcov(wt_head: &Path, manifest_dirs: &BTreeSet<PathBuf>, target_di
         // Isolate per-manifest coverage target dir and clear stale `.profraw` before each run
         // so previous runs or other manifests cannot leak hits into this diff's report.
         let manifest_target = target_dir.join(format!("m{idx}"));
-        let mut clean_cmd = Command::new("cargo");
-        clean_cmd.current_dir(&work_dir).env("CARGO_TARGET_DIR", &manifest_target).args(["llvm-cov", "clean", "--workspace"]);
+        let mut clean_cmd = crate::selector::cargo_cmd(&work_dir, &manifest_target, false, &["llvm-cov", "clean", "--workspace"]);
         let _ = run_with_timeout_parts(&mut clean_cmd, timeout);
 
-        let mut cmd = Command::new("cargo");
-        cmd.current_dir(&work_dir).env("CARGO_TARGET_DIR", &manifest_target).args(["llvm-cov", "--lcov"]);
-        if locked {
-            cmd.arg("--locked");
-        }
+        let mut cmd = crate::selector::cargo_cmd(&work_dir, &manifest_target, locked, &["llvm-cov", "--lcov"]);
         let (code, stdout, stderr, timed_out) = run_with_timeout_parts(&mut cmd, timeout)?;
         if timed_out {
             return Err(format!("cargo llvm-cov timed out after {}s in {}", timeout.as_secs(), work_dir.display()));
