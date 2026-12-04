@@ -41,9 +41,12 @@ jobs:
       - name: Run 9 causal end-to-end self-tests
         run: cargo test --locked -- --nocapture
 
-      - name: Run planted-fault controls
+      - name: Run planted-fault controls & safety counts
         if: matrix.os == 'ubuntu-24.04'
-        run: python3 tools/controls.py
+        run: |
+          python3 tools/counts.py --self-test
+          python3 tools/counts.py
+          python3 tools/controls.py
 
       - name: Package dry-run
         if: matrix.os == 'ubuntu-24.04'
