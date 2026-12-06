@@ -74,18 +74,21 @@ pub fn is_python_code_file(rel_path: &str) -> bool {
 }
 
 /// Returns true if `rel_path` is verifier or gate code where `Causal-Mode: refactor|perf`
-/// must not exempt changes that lack a test diff (BLAKE3 #634 / New-Surface QA Contract).
+/// must not exempt changes that lack a runnable test target (BLAKE3 #634 / New-Surface QA Contract).
 pub fn is_gate_or_verifier_code(rel_path: &str) -> bool {
     if is_python_test_file(rel_path) || is_whole_test_file(rel_path) {
         return false;
     }
-    if rel_path.starts_with("tools/verify/") && rel_path.ends_with(".py") {
+    if (rel_path.starts_with("tools/verify/") && (rel_path.ends_with(".py") || rel_path.ends_with(".sh")))
+        || (rel_path.starts_with("tools/gen_") && rel_path.ends_with(".py"))
+        || (rel_path.starts_with("tools/") && rel_path.ends_with(".sh"))
+        || (rel_path.starts_with(".github/workflows/") && (rel_path.ends_with(".yml") || rel_path.ends_with(".yaml")))
+    {
         return true;
     }
     if matches!(
         rel_path,
-        "tools/causal_check.py"
-            | "tools/land.py"
+        "tools/land.py"
             | "tools/counts.py"
             | "tools/unsafe_reasons.py"
             | "tools/api.py"
@@ -576,7 +579,7 @@ pub fn split_diff(repo: &Path, base: &str, head: &str) -> Result<SplitResult, St
             append_file_patch(&mut test_patch, &fd.header_lines, &fd.hunks);
             continue;
         }
-        if is_python_code_file(&fd.path) {
+        if is_python_code_file(&fd.path) || (!is_rust_file(&fd.path) && is_gate_or_verifier_code(&fd.path)) {
             code_files.insert(fd.path.clone());
             if is_gate_or_verifier_code(&fd.path) {
                 verifier_files.insert(fd.path.clone());

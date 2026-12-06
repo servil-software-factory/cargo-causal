@@ -73,7 +73,7 @@ fn run_cli(mut args: Vec<String>) -> Result<ExitCode, String> {
                 return Ok(ExitCode::SUCCESS);
             }
             "-V" | "--version" => {
-                println!("cargo-causal {}", env!("CARGO_PKG_VERSION"));
+                println!("cargo-causal {} ({})", env!("CARGO_PKG_VERSION"), env!("CARGO_CAUSAL_GIT_SHA"));
                 return Ok(ExitCode::SUCCESS);
             }
             "--base" => base = val("--base")?,

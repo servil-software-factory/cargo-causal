@@ -426,5 +426,38 @@ mod sub_tests {
         String::from_utf8_lossy(&py_weak.stderr)
     );
 
+    // Case 16: Verifier change paired ONLY with a non-runnable #[cfg(test)] helper edit
+    //          must STILL fail closed under refactor/perf mode (no helper-only bypass).
+    let helper_bypass_base = git(&repo, &["rev-parse", "HEAD"]);
+    fs::write(repo.join("tools/verify/toy_isa.py"), "def check(x):\n    return x >= 1\n").unwrap();
+    let lib_src = fs::read_to_string(repo.join("src/lib.rs")).unwrap();
+    fs::write(repo.join("src/lib.rs"), lib_src.replace("fn sample_len() -> usize {", "fn sample_len() -> usize { // touched helper")).unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "verifier refactor with helper-only edit\n\nCausal-Mode: refactor"]);
+    let out16 = run_causal(&repo, &target, &["--base", &helper_bypass_base, "--head", "HEAD", "--mode", "refactor", "--json"]);
+    let s16 = String::from_utf8_lossy(&out16.stdout);
+    assert!(
+        !out16.status.success() && s16.contains("cannot exempt verifier/gate code"),
+        "case16 helper-only test diff must NOT exempt verifier changes:\n{s16}\n{}",
+        String::from_utf8_lossy(&out16.stderr)
+    );
+
+    // Case 17: Shell gate script change (`tools/crates-release.sh`) without a test must fail closed
+    //          even under Causal-Mode: refactor, and `--version` reports version + commit.
+    let sh_base = git(&repo, &["rev-parse", "HEAD"]);
+    fs::write(repo.join("tools/crates-release.sh"), "#!/bin/sh\nexit 0\n").unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "edit release script\n\nCausal-Mode: refactor"]);
+    let out17 = run_causal(&repo, &target, &["--base", &sh_base, "--head", "HEAD", "--mode", "refactor", "--json"]);
+    let s17 = String::from_utf8_lossy(&out17.stdout);
+    assert!(
+        !out17.status.success() && s17.contains("cannot exempt verifier/gate code"),
+        "case17 shell gate script without test must fail closed:\n{s17}\n{}",
+        String::from_utf8_lossy(&out17.stderr)
+    );
+    let ver = Command::new(env!("CARGO_BIN_EXE_cargo-causal")).arg("--version").output().unwrap();
+    let ver_s = String::from_utf8_lossy(&ver.stdout);
+    assert!(ver.status.success() && ver_s.starts_with("cargo-causal 0.2.0-dev ("), "unexpected --version: {ver_s}");
+
     let _ = fs::remove_dir_all(&root);
 }

@@ -248,14 +248,14 @@ pub fn run_causal_check(cfg: &CheckConfig) -> Result<Verdict, String> {
 
     let has_targets = !split.affected_tests.is_empty() || split.doctests_touched || !split.py_test_files.is_empty();
     if matches!(mode, Mode::Refactor | Mode::Perf) && (split.test_patch.trim().is_empty() || !has_targets) {
-        if !split.verifier_files.is_empty() && split.test_patch.trim().is_empty() {
+        if !split.verifier_files.is_empty() {
             verdict.base_outcome = Outcome::NoTestsMatched;
             return Ok(finish(
                 verdict,
                 t0,
                 false,
                 format!(
-                    "{mode} mode cannot exempt verifier/gate code changes ({}) without a test diff; add a planted-fault/unit test proving the check rejects bad inputs.",
+                    "{mode} mode cannot exempt verifier/gate code changes ({}) without a runnable test target; add a planted-fault/unit test proving the check rejects bad inputs.",
                     split.verifier_files.join(", ")
                 ),
             ));

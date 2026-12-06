@@ -1,6 +1,6 @@
 [package]
 name = "cargo-causal"
-version = "0.1.0-dev"
+version = "0.2.0-dev"
 edition = "2024"
 rust-version = "1.85"
 description = "Causal Testing for Rust/Cargo: deterministic RED->GREEN counterfactual commit verification"
