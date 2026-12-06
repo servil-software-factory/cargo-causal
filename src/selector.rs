@@ -317,6 +317,89 @@ fn parse_nextest_summary(text: &str) -> Option<(usize, usize)> {
     last
 }
 
+/// Run targeted Python `unittest` files (`tools/**/test_*.py`, `*_test.py`) with
+/// strict outcome classification (`PASSED`, `RUNTIME_FAIL`, `COMPILE_ERROR`,
+/// `NO_TESTS_MATCHED`, `INFRA_ERROR`, `TIMEOUT`).
+pub fn run_python_tests(wt_root: &Path, py_tests: &[String], timeout: Duration) -> Result<RunResult, String> {
+    let mut total_run = 0usize;
+    let mut combined = String::new();
+    let mut saw_runtime_fail = false;
+    let mut saw_compile_error = false;
+
+    for rel in py_tests {
+        let abs = wt_root.join(rel);
+        if !abs.exists() {
+            saw_compile_error = true;
+            continue;
+        }
+        let parent = abs.parent().unwrap_or(wt_root);
+        let mut cmd = Command::new("python3");
+        cmd.current_dir(wt_root).env("PYTHONPATH", parent).args(["-m", "unittest", rel]);
+        let (code, stdout, stderr, timed_out) = run_with_timeout_parts(&mut cmd, timeout)?;
+        let out = format!("{stdout}{stderr}");
+        if !out.is_empty() {
+            if !combined.is_empty() {
+                combined.push('\n');
+            }
+            combined.push_str(&out);
+        }
+        if timed_out {
+            return Ok(RunResult { outcome: Outcome::Timeout, tests_run: total_run, output: combined });
+        }
+        let (outcome, ran) = classify_python_unittest_output(code, &out);
+        total_run += ran;
+        match outcome {
+            Outcome::Passed => {}
+            Outcome::RuntimeFail => saw_runtime_fail = true,
+            Outcome::CompileError => saw_compile_error = true,
+            Outcome::NoTestsMatched => {}
+            other => return Ok(RunResult { outcome: other, tests_run: total_run, output: combined }),
+        }
+    }
+
+    let outcome = if saw_runtime_fail {
+        Outcome::RuntimeFail
+    } else if saw_compile_error {
+        Outcome::CompileError
+    } else if total_run > 0 {
+        Outcome::Passed
+    } else {
+        Outcome::NoTestsMatched
+    };
+    Ok(RunResult { outcome, tests_run: total_run, output: combined })
+}
+
+fn parse_python_ran(text: &str) -> Option<usize> {
+    let mut last = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("Ran ")
+            && let Some(n_str) = rest.split_whitespace().next()
+            && rest.contains(" test")
+            && let Ok(n) = n_str.parse::<usize>()
+        {
+            last = Some(n);
+        }
+    }
+    last
+}
+
+fn classify_python_unittest_output(code: Option<i32>, text: &str) -> (Outcome, usize) {
+    let ran = parse_python_ran(text);
+    let is_loader_error = text.contains("unittest.loader._FailedTest");
+    match (code, ran) {
+        (Some(0), Some(0)) => (Outcome::NoTestsMatched, 0),
+        (Some(0), Some(n)) => (Outcome::Passed, n),
+        (Some(0), None) => (Outcome::NoTestsMatched, 0),
+        (_, Some(n)) if n > 0 && is_loader_error => (Outcome::CompileError, n),
+        (_, Some(n)) if n > 0 => (Outcome::RuntimeFail, n),
+        _ if text.contains("SyntaxError:") || text.contains("ImportError:") || text.contains("ModuleNotFoundError:") || text.contains("AttributeError:") => {
+            (Outcome::CompileError, 0)
+        }
+        _ => (Outcome::InfraError, 0),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -340,5 +423,17 @@ mod tests {
         assert_eq!(classify_cargo_test_output(Some(101), "test result: FAILED. 1 passed; 1 failed; 0 ignored"), (Outcome::RuntimeFail, 2));
         assert_eq!(classify_cargo_test_output(Some(101), "test result: ok. 2 passed; 0 failed; 0 ignored"), (Outcome::InfraError, 2));
         assert_eq!(classify_cargo_test_output(Some(0), "test result: ok. 2 passed; 0 failed; 0 ignored"), (Outcome::Passed, 2));
+    }
+
+    #[test]
+    fn python_unittest_classifier_distinguishes_pass_fail_loader_empty_and_infra() {
+        assert_eq!(classify_python_unittest_output(Some(0), "Ran 4 tests in 0.01s\n\nOK\n"), (Outcome::Passed, 4));
+        assert_eq!(classify_python_unittest_output(Some(0), "Ran 0 tests in 0.00s\n\nOK\n"), (Outcome::NoTestsMatched, 0));
+        assert_eq!(classify_python_unittest_output(Some(1), "FAIL: test_a\nRan 2 tests in 0.01s\n\nFAILED (failures=1)\n"), (Outcome::RuntimeFail, 2));
+        assert_eq!(
+            classify_python_unittest_output(Some(1), "ERROR: foo (unittest.loader._FailedTest)\nImportError: no module\nRan 1 test in 0.00s\n"),
+            (Outcome::CompileError, 1)
+        );
+        assert_eq!(classify_python_unittest_output(Some(2), "python3: unrecognized argument\n"), (Outcome::InfraError, 0));
     }
 }

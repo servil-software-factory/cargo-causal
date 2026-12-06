@@ -376,5 +376,55 @@ mod sub_tests {
         );
     }
 
+    // Case 14: Verifier/gate code changed without any test diff MUST fail closed even in refactor/perf mode (BLAKE3 #634).
+    let verifier_base = git(&repo, &["rev-parse", "HEAD"]);
+    fs::create_dir_all(repo.join("tools/verify")).unwrap();
+    fs::write(repo.join("tools/verify/toy_isa.py"), "def check(x):\n    return x >= 0\n").unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "add toy verifier\n\nCausal-Mode: refactor"]);
+    for mode in ["auto", "refactor", "perf"] {
+        let out = run_causal(&repo, &target, &["--base", &verifier_base, "--head", "HEAD", "--mode", mode, "--json"]);
+        let s = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            !out.status.success() && s.contains("cannot exempt verifier/gate code"),
+            "case14 ({mode}) must reject verifier change without test diff:\n{s}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // Case 15: Python unittest causal check — real RED->GREEN passes, weak test ALREADY GREEN on BASE is rejected.
+    let py_base = git(&repo, &["rev-parse", "HEAD"]);
+    fs::write(repo.join("tools/verify/toy_isa.py"), "def check(x):\n    return x > 0\n").unwrap();
+    fs::write(
+        repo.join("tools/verify/test_toy_isa.py"),
+        "import unittest\nimport toy_isa\n\nclass T(unittest.TestCase):\n    def test_rejects_zero(self):\n        self.assertFalse(toy_isa.check(0))\n",
+    )
+    .unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "fix toy verifier rejects zero"]);
+    let py_ok = run_causal(&repo, &target, &["--base", &py_base, "--head", "HEAD", "--json"]);
+    let s_py_ok = String::from_utf8_lossy(&py_ok.stdout);
+    assert!(
+        py_ok.status.success() && s_py_ok.contains("\"base_outcome\": \"RUNTIME_FAIL\"") && s_py_ok.contains("\"head_outcome\": \"PASSED\""),
+        "case15a Python RED->GREEN should pass:\n{s_py_ok}\n{}",
+        String::from_utf8_lossy(&py_ok.stderr)
+    );
+
+    let py_weak_base = git(&repo, &["rev-parse", "HEAD"]);
+    fs::write(
+        repo.join("tools/verify/test_toy_isa.py"),
+        "import unittest\nimport toy_isa\n\nclass T(unittest.TestCase):\n    def test_rejects_zero(self):\n        self.assertFalse(toy_isa.check(0))\n    def test_weak_positive(self):\n        self.assertTrue(toy_isa.check(1))\n",
+    )
+    .unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "add weak python test"]);
+    let py_weak = run_causal(&repo, &target, &["--base", &py_weak_base, "--head", "HEAD", "--json"]);
+    let s_py_weak = String::from_utf8_lossy(&py_weak.stdout);
+    assert!(
+        !py_weak.status.success() && s_py_weak.contains("\"base_outcome\": \"PASSED\""),
+        "case15b weak Python test already green on BASE must fail:\n{s_py_weak}\n{}",
+        String::from_utf8_lossy(&py_weak.stderr)
+    );
+
     let _ = fs::remove_dir_all(&root);
 }

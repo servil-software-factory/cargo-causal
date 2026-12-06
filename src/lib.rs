@@ -18,7 +18,7 @@ pub mod worktree;
 
 use crate::coverage::{collect_lcov, evaluate_diff_coverage};
 use crate::git_split::{ManifestTarget, split_diff};
-use crate::selector::{RunResult, RunnerKind, run_targeted};
+use crate::selector::{RunResult, RunnerKind, run_python_tests, run_targeted};
 use crate::verdict::{Mode, Outcome, Verdict};
 use crate::worktree::ScratchWorktrees;
 use std::collections::BTreeMap;
@@ -146,6 +146,50 @@ fn run_across_manifests(
     Ok(RunResult { outcome, tests_run: total_run, output: combined })
 }
 
+fn run_suite(wt_root: &Path, split: &crate::git_split::SplitResult, cfg: &CheckConfig, target_dir: &Path, require_all_pass: bool) -> Result<RunResult, String> {
+    let mut total_run = 0usize;
+    let mut combined = String::new();
+    let mut best = Outcome::NoTestsMatched;
+
+    if !split.manifest_targets.is_empty() {
+        let rust_res = run_across_manifests(wt_root, &split.manifest_targets, cfg.runner, target_dir, cfg.locked, cfg.timeout, require_all_pass)?;
+        total_run += rust_res.tests_run;
+        combined.push_str(&rust_res.output);
+        if require_all_pass && rust_res.outcome != Outcome::Passed {
+            return Ok(rust_res);
+        }
+        if !matches!(rust_res.outcome, Outcome::Passed | Outcome::RuntimeFail | Outcome::CompileError | Outcome::NoTestsMatched) {
+            return Ok(rust_res);
+        }
+        if base_outcome_rank(rust_res.outcome) > base_outcome_rank(best) {
+            best = rust_res.outcome;
+        }
+    }
+
+    if !split.py_test_files.is_empty() {
+        let py_res = run_python_tests(wt_root, &split.py_test_files, cfg.timeout)?;
+        total_run += py_res.tests_run;
+        if !py_res.output.is_empty() {
+            if !combined.is_empty() {
+                combined.push('\n');
+            }
+            combined.push_str(&py_res.output);
+        }
+        if require_all_pass && py_res.outcome != Outcome::Passed {
+            return Ok(RunResult { outcome: py_res.outcome, tests_run: total_run, output: combined });
+        }
+        if !matches!(py_res.outcome, Outcome::Passed | Outcome::RuntimeFail | Outcome::CompileError | Outcome::NoTestsMatched) {
+            return Ok(RunResult { outcome: py_res.outcome, tests_run: total_run, output: combined });
+        }
+        if base_outcome_rank(py_res.outcome) > base_outcome_rank(best) {
+            best = py_res.outcome;
+        }
+    }
+
+    let outcome = if require_all_pass { if best == Outcome::Passed && total_run > 0 { Outcome::Passed } else { Outcome::NoTestsMatched } } else { best };
+    Ok(RunResult { outcome, tests_run: total_run, output: combined })
+}
+
 fn git_apply(wt: &Path, patch_path: &Path) -> Result<Result<(), String>, String> {
     let out = Command::new("git")
         .current_dir(wt)
@@ -174,12 +218,15 @@ pub fn run_causal_check(cfg: &CheckConfig) -> Result<Verdict, String> {
 
     let split = split_diff(&cfg.repo, &cfg.base, &cfg.head)?;
 
+    let mut affected_display = split.affected_tests.clone();
+    affected_display.extend(split.py_test_files.iter().cloned());
+
     let mut verdict = Verdict {
         mode,
         base: cfg.base.clone(),
         head: cfg.head.clone(),
         runner: cfg.runner.as_str().to_string(),
-        affected_tests: split.affected_tests.clone(),
+        affected_tests: affected_display,
         doctests_touched: split.doctests_touched,
         code_files_touched: split.code_files.clone(),
         test_files_touched: split.test_files.clone(),
@@ -196,14 +243,30 @@ pub fn run_causal_check(cfg: &CheckConfig) -> Result<Verdict, String> {
     if split.test_patch.trim().is_empty() && split.code_files.is_empty() {
         verdict.base_outcome = Outcome::Skipped;
         verdict.head_outcome = Outcome::Skipped;
-        return Ok(finish(verdict, t0, true, "No Rust source or test changes in range (docs/manifests/tools-only change)."));
+        return Ok(finish(verdict, t0, true, "No Rust or tools source/test changes in range (docs/manifests-only change)."));
     }
 
-    let has_targets = !split.affected_tests.is_empty() || split.doctests_touched;
+    let has_targets = !split.affected_tests.is_empty() || split.doctests_touched || !split.py_test_files.is_empty();
     if matches!(mode, Mode::Refactor | Mode::Perf) && (split.test_patch.trim().is_empty() || !has_targets) {
+        if !split.verifier_files.is_empty() && split.test_patch.trim().is_empty() {
+            verdict.base_outcome = Outcome::NoTestsMatched;
+            return Ok(finish(
+                verdict,
+                t0,
+                false,
+                format!(
+                    "{mode} mode cannot exempt verifier/gate code changes ({}) without a test diff; add a planted-fault/unit test proving the check rejects bad inputs.",
+                    split.verifier_files.join(", ")
+                ),
+            ));
+        }
         verdict.base_outcome = Outcome::SkippedNoTestDiff;
         verdict.head_outcome = Outcome::SkippedNoTestDiff;
-        let detail = if split.test_patch.trim().is_empty() { "no test diff" } else { "test helper/fixture diff only (no named #[test] or doctest target)" };
+        let detail = if split.test_patch.trim().is_empty() {
+            "no test diff"
+        } else {
+            "test helper/fixture diff only (no named #[test], doctest, or Python unittest target)"
+        };
         return Ok(finish(verdict, t0, true, format!("{mode} commit with {detail}; existing test suite covers invariants.")));
     }
 
@@ -224,12 +287,12 @@ pub fn run_causal_check(cfg: &CheckConfig) -> Result<Verdict, String> {
 
     let base_target = cfg.target_dir.join("base");
     let head_target = cfg.target_dir.join("head");
-    let base_res = run_across_manifests(&wt_base, &split.manifest_targets, cfg.runner, &base_target, cfg.locked, cfg.timeout, false)?;
+    let base_res = run_suite(&wt_base, &split, cfg, &base_target, false)?;
     verdict.base_outcome = base_res.outcome;
     verdict.base_tests_run = base_res.tests_run;
 
     let wt_head = scratch.add("wt-head", &cfg.head)?;
-    let head_res = run_across_manifests(&wt_head, &split.manifest_targets, cfg.runner, &head_target, cfg.locked, cfg.timeout, true)?;
+    let head_res = run_suite(&wt_head, &split, cfg, &head_target, true)?;
     verdict.head_outcome = head_res.outcome;
     verdict.head_tests_run = head_res.tests_run;
 

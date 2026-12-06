@@ -34,6 +34,11 @@ pub struct SplitResult {
     pub added_code_lines: BTreeMap<String, BTreeSet<usize>>,
     /// Enclosing `Cargo.toml` directories containing changed production code files.
     pub code_manifest_dirs: BTreeSet<PathBuf>,
+    /// Added/modified Python `unittest` test files (`tools/**/test_*.py`, `*_test.py`).
+    pub py_test_files: Vec<String>,
+    /// Changed verifier / gate implementation files that cannot be exempted by
+    /// `Causal-Mode: refactor|perf` without a test diff.
+    pub verifier_files: Vec<String>,
 }
 
 /// Returns true if `rel_path` is a whole test file by path convention.
@@ -52,6 +57,48 @@ pub fn is_whole_test_file(rel_path: &str) -> bool {
 /// Returns true if `rel_path` is a Rust source file.
 pub fn is_rust_file(rel_path: &str) -> bool {
     rel_path.ends_with(".rs")
+}
+
+/// Returns true if `rel_path` is a Python `unittest` test file.
+pub fn is_python_test_file(rel_path: &str) -> bool {
+    if !rel_path.ends_with(".py") {
+        return false;
+    }
+    let name = Path::new(rel_path).file_name().and_then(|s| s.to_str()).unwrap_or("");
+    name.starts_with("test_") || name.ends_with("_test.py") || name.ends_with("_tests.py") || rel_path.starts_with("tests/") || rel_path.contains("/tests/")
+}
+
+/// Returns true if `rel_path` is a non-test Python source file under `tools/`.
+pub fn is_python_code_file(rel_path: &str) -> bool {
+    rel_path.ends_with(".py") && rel_path.starts_with("tools/") && !is_python_test_file(rel_path)
+}
+
+/// Returns true if `rel_path` is verifier or gate code where `Causal-Mode: refactor|perf`
+/// must not exempt changes that lack a test diff (BLAKE3 #634 / New-Surface QA Contract).
+pub fn is_gate_or_verifier_code(rel_path: &str) -> bool {
+    if is_python_test_file(rel_path) || is_whole_test_file(rel_path) {
+        return false;
+    }
+    if rel_path.starts_with("tools/verify/") && rel_path.ends_with(".py") {
+        return true;
+    }
+    if matches!(
+        rel_path,
+        "tools/causal_check.py"
+            | "tools/land.py"
+            | "tools/counts.py"
+            | "tools/unsafe_reasons.py"
+            | "tools/api.py"
+            | "tools/stack_budget.py"
+            | "tools/dependency_policy.py"
+            | "tools/release-check.py"
+            | "tools/release_artifacts.py"
+            | "tools/check-waker-order.py"
+            | "tools/pipeline_model_controls.py"
+    ) {
+        return true;
+    }
+    rel_path.ends_with(".rs") && (rel_path.contains("/verify") || rel_path.contains("verifier"))
 }
 
 /// Line-level classification of a Rust source file into test-only lines
@@ -517,8 +564,25 @@ pub fn split_diff(repo: &Path, base: &str, head: &str) -> Result<SplitResult, St
     let mut per_manifest: BTreeMap<PathBuf, (BTreeSet<String>, bool)> = BTreeMap::new();
     let mut added_code_lines: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
     let mut code_manifest_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut py_test_files: BTreeSet<String> = BTreeSet::new();
+    let mut verifier_files: BTreeSet<String> = BTreeSet::new();
 
     for fd in file_diffs {
+        if is_python_test_file(&fd.path) {
+            test_files.insert(fd.path.clone());
+            if !fd.is_deleted {
+                py_test_files.insert(fd.path.clone());
+            }
+            append_file_patch(&mut test_patch, &fd.header_lines, &fd.hunks);
+            continue;
+        }
+        if is_python_code_file(&fd.path) {
+            code_files.insert(fd.path.clone());
+            if is_gate_or_verifier_code(&fd.path) {
+                verifier_files.insert(fd.path.clone());
+            }
+            continue;
+        }
         if !is_rust_file(&fd.path) {
             continue;
         }
@@ -589,6 +653,9 @@ pub fn split_diff(repo: &Path, base: &str, head: &str) -> Result<SplitResult, St
         if has_code_hunk {
             code_files.insert(fd.path.clone());
             code_manifest_dirs.insert(manifest_dir);
+            if is_gate_or_verifier_code(&fd.path) {
+                verifier_files.insert(fd.path.clone());
+            }
         }
     }
 
@@ -613,6 +680,8 @@ pub fn split_diff(repo: &Path, base: &str, head: &str) -> Result<SplitResult, St
         manifest_targets,
         added_code_lines,
         code_manifest_dirs,
+        py_test_files: py_test_files.into_iter().collect(),
+        verifier_files: verifier_files.into_iter().collect(),
     })
 }
 
