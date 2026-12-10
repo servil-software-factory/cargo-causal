@@ -9,7 +9,7 @@ Implements Half 1 of [Servil Software Factory Manual — Chapter 2: Causal Testi
 3. Runs **only the added/modified tests** (via `cargo nextest` when installed, or `cargo test`) plus touched doctests on `BASE + test_diff` and strictly classifies the outcome:
    - `RUNTIME_FAIL` (genuine semantic RED witness)
    - `PASSED` (vacuous witness — already passed on `BASE`!)
-   - `COMPILE_ERROR` (rejected in `--mode fix`, accepted in `--mode api`)
+   - `COMPILE_ERROR` (rejected in `--mode fix`, accepted in `--mode api` and `--mode refactor` when symbols/signatures are reshaped)
    - `NO_TESTS_MATCHED` (rejects `#[ignore]`d or zero-executed witnesses)
    - `INFRA_ERROR` (rejects 0-test runner/lockfile failures so they can never masquerade as a semantic RED witness)
    - `TIMEOUT` (bounded execution with clean child termination)
@@ -57,7 +57,7 @@ cargo causal --base HEAD~1 --runner cargo
 
 ### Commit trailer (`Causal-Mode:`)
 
-When `--mode` is omitted (`auto`), `cargo-causal` inspects non-merge commits in `BASE..HEAD` for a `Causal-Mode: fix|api|perf|refactor` trailer and applies the **strictest** mode in the range (`fix > api > perf > refactor`) so a trailing refactor commit cannot weaken an earlier fix in the same PR.
+When `--mode` is omitted (`auto`), `cargo-causal` inspects non-merge commits in `BASE..HEAD` for a `Causal-Mode: fix|api|perf|refactor` trailer (also accepting aliases `bug`/`behavior`, `feature`, and `docs`/`tools`/`ci`) and applies the **strictest** mode in the range (`fix > api > perf > refactor`) so a trailing refactor commit cannot weaken an earlier fix in the same PR. If no commit in the range carries an explicit trailer, `cargo-causal` falls back to any `Causal-Mode:` line in the `CARGO_CAUSAL_PR_BODY` environment variable before defaulting to `fix`.
 
 ## Self-tests & planted-fault controls
 

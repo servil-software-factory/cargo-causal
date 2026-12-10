@@ -59,8 +59,26 @@ pub fn infer_mode(repo: &Path, base: &str, head: &str) -> Result<Mode, String> {
         return Err(format!("git log {base}..{head} failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
     }
     let raw = String::from_utf8_lossy(&out.stdout);
-    if let Some(strictest) = raw.split('\0').filter(|c| !c.trim().is_empty()).map(|msg| extract_causal_trailer(msg).unwrap_or(Mode::Fix)).max() {
-        return Ok(strictest);
+    let commit_msgs: Vec<&str> = raw.split('\0').filter(|c| !c.trim().is_empty()).collect();
+    if !commit_msgs.is_empty() {
+        let mut any_explicit = false;
+        let mut strictest = Mode::Refactor;
+        for msg in &commit_msgs {
+            match extract_causal_trailer(msg) {
+                Some(m) => {
+                    any_explicit = true;
+                    strictest = strictest.max(m);
+                }
+                None => strictest = Mode::Fix,
+            }
+        }
+        if any_explicit {
+            return Ok(strictest);
+        }
+        if let Some(m) = std::env::var("CARGO_CAUSAL_PR_BODY").ok().as_deref().and_then(extract_causal_trailer) {
+            return Ok(m);
+        }
+        return Ok(Mode::Fix);
     }
     let single = Command::new("git")
         .current_dir(repo)
@@ -69,7 +87,13 @@ pub fn infer_mode(repo: &Path, base: &str, head: &str) -> Result<Mode, String> {
         .output()
         .map_err(|e| format!("spawn git log -1: {e}"))?;
     let msg = String::from_utf8_lossy(&single.stdout);
-    Ok(extract_causal_trailer(&msg).unwrap_or(Mode::Fix))
+    if let Some(m) = extract_causal_trailer(&msg) {
+        return Ok(m);
+    }
+    if let Some(m) = std::env::var("CARGO_CAUSAL_PR_BODY").ok().as_deref().and_then(extract_causal_trailer) {
+        return Ok(m);
+    }
+    Ok(Mode::Fix)
 }
 
 fn extract_causal_trailer(commit_msg: &str) -> Option<Mode> {
@@ -272,7 +296,14 @@ pub fn run_causal_check(cfg: &CheckConfig) -> Result<Verdict, String> {
 
     if split.test_patch.trim().is_empty() || !has_targets {
         verdict.base_outcome = Outcome::NoTestsMatched;
-        return Ok(finish(verdict, t0, false, format!("mode={mode} requires at least one added/modified test or doctest as a causal witness.")));
+        return Ok(finish(
+            verdict,
+            t0,
+            false,
+            format!(
+                "mode={mode} requires at least one added/modified test or doctest as a causal witness (if this is not a bug fix, declare `Causal-Mode: api|refactor|perf` in the commit message or PR body)."
+            ),
+        ));
     }
 
     let mut scratch = ScratchWorktrees::new(&cfg.repo)?;
@@ -326,7 +357,7 @@ pub fn run_causal_check(cfg: &CheckConfig) -> Result<Verdict, String> {
             (Mode::Fix, Outcome::CompileError) => (
                 false,
                 format!(
-                    "BASE + test_diff failed to compile (not a semantic RED witness). Test through the existing public API, or declare Causal-Mode: api if adding new public symbols.\n{}",
+                    "BASE + test_diff failed to compile (not a semantic RED witness). Test through the existing public API, or declare `Causal-Mode: api` (new public symbols) / `Causal-Mode: refactor` (reshaped signatures) in the commit message or PR body.\n{}",
                     tail_snippet(&base_res.output, 800)
                 ),
             ),
@@ -355,6 +386,13 @@ pub fn run_causal_check(cfg: &CheckConfig) -> Result<Verdict, String> {
             (Mode::Perf | Mode::Refactor, Outcome::RuntimeFail | Outcome::Passed) => {
                 (true, format!("{mode} commit verified (base={}, head=PASSED, ran={}).", base_res.outcome, head_res.tests_run))
             }
+            (Mode::Refactor, Outcome::CompileError) => (
+                true,
+                format!(
+                    "refactor commit verified (BASE+test_diff compile-gated after symbol/signature reshape; {} test(s) passed on {}).",
+                    head_res.tests_run, cfg.head
+                ),
+            ),
             (Mode::Perf | Mode::Refactor, other) => (false, format!("Unexpected BASE outcome for {mode} commit: {other}.")),
         }
     };

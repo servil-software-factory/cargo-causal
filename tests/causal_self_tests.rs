@@ -459,5 +459,57 @@ mod sub_tests {
     let ver_s = String::from_utf8_lossy(&ver.stdout);
     assert!(ver.status.success() && ver_s.starts_with("cargo-causal 0.2.0-dev ("), "unexpected --version: {ver_s}");
 
+    // Case 18: Refactor commit that renames a production function and updates its test
+    //          (BASE+test_diff COMPILE_ERROR, HEAD PASSED) succeeds in `refactor` mode,
+    //          supports CARGO_CAUSAL_PR_BODY fallback when commit has no trailer,
+    //          and lets explicit commit trailers override CARGO_CAUSAL_PR_BODY.
+    let lib_pre = fs::read_to_string(repo.join("src/lib.rs")).unwrap();
+    fs::write(repo.join("src/lib.rs"), format!("pub fn scale_v1(x: usize) -> usize {{ x * 2 }}\n{lib_pre}")).unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "seed production fn for refactor test"]);
+    let ref_base = git(&repo, &["rev-parse", "HEAD"]);
+
+    let lib_src = fs::read_to_string(repo.join("src/lib.rs")).unwrap();
+    let renamed = lib_src.replace("pub fn scale_v1(x: usize) -> usize", "pub fn scale_v2(x: usize) -> usize");
+    let test_append =
+        "\n#[cfg(test)]\nmod refactor_rename_test {\n    #[test]\n    fn test_renamed_helper() {\n        assert_eq!(super::scale_v2(2), 4);\n    }\n}\n";
+    fs::write(repo.join("src/lib.rs"), format!("{renamed}{test_append}")).unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "rename production fn without trailer"]);
+
+    // Without trailer or PR body: defaults to fix and fails on COMPILE_ERROR.
+    let out18_fix = run_causal(&repo, &target, &["--base", &ref_base, "--head", "HEAD", "--json"]);
+    let s18_fix = String::from_utf8_lossy(&out18_fix.stdout);
+    assert!(
+        !out18_fix.status.success() && s18_fix.contains("\"base_outcome\": \"COMPILE_ERROR\""),
+        "case18a fix mode must still reject COMPILE_ERROR:\n{s18_fix}"
+    );
+
+    // With CARGO_CAUSAL_PR_BODY="Causal-Mode: refactor": inferred as refactor and passes.
+    let out18_pr = Command::new(env!("CARGO_BIN_EXE_cargo-causal"))
+        .env("CARGO_CAUSAL_PR_BODY", "Summary of cleanup.\n\nCausal-Mode: refactor\n")
+        .args(["--repo", repo.to_str().unwrap(), "--target-dir", target.to_str().unwrap(), "--base", &ref_base, "--head", "HEAD", "--json"])
+        .output()
+        .unwrap();
+    let s18_pr = String::from_utf8_lossy(&out18_pr.stdout);
+    assert!(
+        out18_pr.status.success() && s18_pr.contains("\"mode\": \"refactor\"") && s18_pr.contains("\"base_outcome\": \"COMPILE_ERROR\""),
+        "case18b PR-body refactor fallback should pass on COMPILE_ERROR:\n{s18_pr}\n{}",
+        String::from_utf8_lossy(&out18_pr.stderr)
+    );
+
+    // Explicit commit trailer `Causal-Mode: bug` overrides CARGO_CAUSAL_PR_BODY="Causal-Mode: refactor".
+    git(&repo, &["commit", "--amend", "-q", "-m", "rename internal helper\n\nCausal-Mode: bug"]);
+    let out18_override = Command::new(env!("CARGO_BIN_EXE_cargo-causal"))
+        .env("CARGO_CAUSAL_PR_BODY", "Causal-Mode: refactor")
+        .args(["--repo", repo.to_str().unwrap(), "--target-dir", target.to_str().unwrap(), "--base", &ref_base, "--head", "HEAD", "--json"])
+        .output()
+        .unwrap();
+    let s18_ov = String::from_utf8_lossy(&out18_override.stdout);
+    assert!(
+        !out18_override.status.success() && s18_ov.contains("\"mode\": \"fix\""),
+        "case18c explicit commit trailer must override CARGO_CAUSAL_PR_BODY:\n{s18_ov}"
+    );
+
     let _ = fs::remove_dir_all(&root);
 }

@@ -15,10 +15,10 @@ pub enum Mode {
 impl Mode {
     pub fn parse(s: &str) -> Result<Self, String> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "fix" | "behavior" => Ok(Self::Fix),
-            "api" => Ok(Self::Api),
+            "fix" | "bug" | "behavior" => Ok(Self::Fix),
+            "api" | "feature" => Ok(Self::Api),
             "perf" => Ok(Self::Perf),
-            "refactor" | "docs" | "tools" => Ok(Self::Refactor),
+            "refactor" | "docs" | "tools" | "ci" => Ok(Self::Refactor),
             other => Err(format!("invalid mode {other:?} (expected auto, fix, api, perf, or refactor)")),
         }
     }
