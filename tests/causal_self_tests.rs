@@ -511,5 +511,16 @@ mod sub_tests {
         "case18c explicit commit trailer must override CARGO_CAUSAL_PR_BODY:\n{s18_ov}"
     );
 
+    // Case 19: Pure `.github/workflows/*.yml` edits (exercised directly by GitHub Actions)
+    //          must not require a Rust/Python unit test diff in `refactor` mode.
+    let wf_base = git(&repo, &["rev-parse", "HEAD"]);
+    fs::create_dir_all(repo.join(".github/workflows")).unwrap();
+    fs::write(repo.join(".github/workflows/ci.yml"), "name: CI\non: [push]\n").unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "ci: tweak workflow matrix\n\nCausal-Mode: ci"]);
+    let out19 = run_causal(&repo, &target, &["--base", &wf_base, "--head", "HEAD", "--json"]);
+    let s19 = String::from_utf8_lossy(&out19.stdout);
+    assert!(out19.status.success(), "case19 workflow-only YAML edit should pass cleanly:\n{s19}\n{}", String::from_utf8_lossy(&out19.stderr));
+
     let _ = fs::remove_dir_all(&root);
 }

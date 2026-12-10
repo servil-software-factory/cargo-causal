@@ -82,7 +82,6 @@ pub fn is_gate_or_verifier_code(rel_path: &str) -> bool {
     if (rel_path.starts_with("tools/verify/") && (rel_path.ends_with(".py") || rel_path.ends_with(".sh")))
         || (rel_path.starts_with("tools/gen_") && rel_path.ends_with(".py"))
         || (rel_path.starts_with("tools/") && rel_path.ends_with(".sh"))
-        || (rel_path.starts_with(".github/workflows/") && (rel_path.ends_with(".yml") || rel_path.ends_with(".yaml")))
     {
         return true;
     }
