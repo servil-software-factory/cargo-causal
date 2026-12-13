@@ -52,6 +52,12 @@ CONTROLS = [
         "    if matches!(mode, Mode::Refactor | Mode::Perf) && (split.test_patch.trim().is_empty() || !has_targets) {",
         "    if split.test_patch.trim().is_empty() || !has_targets {",
     ),
+    (
+        "misclassify-shipped-self-test-as-whole-test-file",
+        "src/git_split.rs",
+        "    if let Some(cfg_test) = parent_mod_cfg_test(repo, rev, rel_path) {\n        return cfg_test;\n    }",
+        "    if rel_path.ends_with(\"_test.rs\") {\n        return true;\n    }",
+    ),
 ]
 
 

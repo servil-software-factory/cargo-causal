@@ -41,17 +41,166 @@ pub struct SplitResult {
     pub verifier_files: Vec<String>,
 }
 
-/// Returns true if `rel_path` is a whole test file by path convention.
+/// Returns true if `rel_path` is a Cargo integration test or benchmark target.
+pub fn is_cargo_test_target(rel_path: &str) -> bool {
+    if !rel_path.ends_with(".rs") {
+        return false;
+    }
+    rel_path.starts_with("tests/") || rel_path.contains("/tests/") || rel_path.starts_with("benches/") || rel_path.contains("/benches/")
+}
+
+/// Returns true if `rel_path` is a whole test file by path convention alone.
+///
+/// Shipped runtime self-test modules (`self_test.rs`) are never whole-test files;
+/// for `src/**` files, `split_diff` prefers the actual `mod <name>;` declaration
+/// in the enclosing parent module (`#[cfg(test)] mod ...;` vs unconditional `mod ...;`).
 pub fn is_whole_test_file(rel_path: &str) -> bool {
     if !rel_path.ends_with(".rs") {
         return false;
     }
-    rel_path.starts_with("tests/")
-        || rel_path.contains("/tests/")
-        || rel_path.starts_with("benches/")
-        || rel_path.contains("/benches/")
-        || rel_path.ends_with("_test.rs")
-        || rel_path.ends_with("_tests.rs")
+    if is_cargo_test_target(rel_path) {
+        return true;
+    }
+    let name = Path::new(rel_path).file_name().and_then(|s| s.to_str()).unwrap_or("");
+    if name == "self_test.rs" {
+        return false;
+    }
+    rel_path.ends_with("_test.rs") || rel_path.ends_with("_tests.rs")
+}
+
+/// Returns true if the source file starts with an inner `#![cfg(test)]` attribute.
+fn has_inner_cfg_test(src: &str) -> bool {
+    for raw in src.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with("//") {
+            continue;
+        }
+        if !trimmed.starts_with("#![") {
+            return false;
+        }
+        let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+        if compact.starts_with("#![cfg(test)]") || compact.starts_with("#![cfg(all(test,") || (compact.starts_with("#![cfg(all(") && compact.contains(",test"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// If `line` declares an external module `mod <stem>;` (optionally prefixed by
+/// visibility or inline attributes), returns the prefix before `mod`.
+fn mod_decl_prefix<'a>(line: &'a str, stem: &str) -> Option<&'a str> {
+    let code = line.split("//").next().unwrap_or("").trim();
+    let without_semi = code.strip_suffix(';')?.trim_end();
+    let before_stem = without_semi.strip_suffix(stem)?;
+    if before_stem.is_empty() || !before_stem.ends_with(char::is_whitespace) {
+        return None;
+    }
+    let before_mod_ws = before_stem.trim_end();
+    let prefix = before_mod_ws.strip_suffix("mod")?;
+    if !prefix.is_empty() {
+        let prev = prefix.as_bytes()[prefix.len() - 1];
+        if is_ident_char(prev) {
+            return None;
+        }
+        let trimmed_prefix = prefix.trim();
+        // Reject non-declaration statements such as `use ... mod foo;`.
+        if trimmed_prefix.starts_with("use ") || trimmed_prefix.starts_with("extern ") || trimmed_prefix.starts_with("fn ") {
+            return None;
+        }
+    }
+    Some(prefix)
+}
+
+/// Inspect the enclosing parent module (`lib.rs`, `main.rs`, `mod.rs`, or
+/// `<dir>.rs`) at `rev` for `mod <stem>;` and report whether that declaration
+/// is gated by `#[cfg(test)]` (`Some(true)`) or unconditional (`Some(false)`).
+fn parent_mod_cfg_test(repo: &Path, rev: &str, rel_path: &str) -> Option<bool> {
+    let p = Path::new(rel_path);
+    let stem = p.file_stem()?.to_str()?;
+    if matches!(stem, "lib" | "main" | "mod") {
+        return None;
+    }
+    let dir = p.parent()?;
+    let mut candidates: Vec<String> = Vec::with_capacity(4);
+    for name in ["lib.rs", "main.rs", "mod.rs"] {
+        let cand = if dir.as_os_str().is_empty() { PathBuf::from(name) } else { dir.join(name) };
+        candidates.push(cand.to_string_lossy().replace('\\', "/"));
+    }
+    if let (Some(grand), Some(dir_name)) = (dir.parent(), dir.file_name().and_then(|s| s.to_str())) {
+        let sibling = if grand.as_os_str().is_empty() { PathBuf::from(format!("{dir_name}.rs")) } else { grand.join(format!("{dir_name}.rs")) };
+        candidates.push(sibling.to_string_lossy().replace('\\', "/"));
+    }
+
+    for parent_rel in candidates {
+        let Some(parent_src) = git_show_file(repo, rev, &parent_rel) else {
+            continue;
+        };
+        let lines: Vec<&str> = parent_src.lines().collect();
+        for (idx, line) in lines.iter().enumerate() {
+            let Some(prefix) = mod_decl_prefix(line, stem) else {
+                continue;
+            };
+            if prefix.split("#[").skip(1).any(|part| is_cfg_test_attr(&format!("#[{part}"))) {
+                return Some(true);
+            }
+            let mut j = idx;
+            let mut attr_acc = String::new();
+            let mut in_multiline_attr = false;
+            while j > 0 {
+                j -= 1;
+                let prev = lines[j].trim();
+                if in_multiline_attr {
+                    attr_acc.insert_str(0, prev);
+                    if prev.starts_with("#[") {
+                        if is_cfg_test_attr(&attr_acc) {
+                            return Some(true);
+                        }
+                        attr_acc.clear();
+                        in_multiline_attr = false;
+                    }
+                    continue;
+                }
+                if prev.is_empty() || prev.starts_with("//") {
+                    continue;
+                }
+                if prev.starts_with("#[") {
+                    if is_cfg_test_attr(prev) {
+                        return Some(true);
+                    }
+                    continue;
+                }
+                if prev.ends_with(']') && !prev.contains(';') && !prev.contains('{') && !prev.contains('}') {
+                    attr_acc.clear();
+                    attr_acc.push_str(prev);
+                    in_multiline_attr = true;
+                    continue;
+                }
+                break;
+            }
+            return Some(false);
+        }
+    }
+    None
+}
+
+/// Ground-truth determination of whether `rel_path` is a whole-test Rust file.
+fn is_whole_test_rust_file(repo: &Path, rev: &str, rel_path: &str, src: Option<&str>) -> bool {
+    if is_cargo_test_target(rel_path) {
+        return true;
+    }
+    if src.is_some_and(has_inner_cfg_test) {
+        return true;
+    }
+    if let Some(cfg_test) = parent_mod_cfg_test(repo, rev, rel_path) {
+        return cfg_test;
+    }
+    if !is_whole_test_file(rel_path) {
+        return false;
+    }
+    // Fallback when no parent `mod` declaration is found: a file containing an
+    // internal `#[cfg(test)]` block is a mixed production+test file, not whole-test.
+    !src.is_some_and(|s| s.lines().any(|l| is_cfg_test_attr(l.trim())))
 }
 
 /// Returns true if `rel_path` is a Rust source file.
@@ -589,11 +738,13 @@ pub fn split_diff(repo: &Path, base: &str, head: &str) -> Result<SplitResult, St
             continue;
         }
 
+        let inspect_rev = if fd.is_deleted { base } else { head };
         let head_src = if fd.is_deleted { None } else { git_show_file(repo, head, &fd.path) };
+        let inspect_src = if fd.is_deleted { git_show_file(repo, base, &fd.path) } else { head_src.clone() };
         let head_map = head_src.as_deref().map(analyze_rust_file).unwrap_or_default();
         let manifest_dir = find_manifest_dir(repo, head, &fd.path);
 
-        if is_whole_test_file(&fd.path) {
+        if is_whole_test_rust_file(repo, inspect_rev, &fd.path, inspect_src.as_deref()) {
             test_files.insert(fd.path.clone());
             append_file_patch(&mut test_patch, &fd.header_lines, &fd.hunks);
             let entry = per_manifest.entry(manifest_dir).or_default();

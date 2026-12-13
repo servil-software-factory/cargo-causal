@@ -524,3 +524,96 @@ mod sub_tests {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn shipped_self_test_module_is_split_as_production_plus_cfg_test_not_whole_test_file() {
+    let root = temp_root("self-test-mod");
+    let (repo, target, _) = setup_base_repo(&root);
+
+    // Add an unconditional shipped runtime module named `src/self_test.rs`
+    // (matching BLAKE3's `src/self_test.rs`, #14) and a `#[cfg(test)]`-gated
+    // helper test module `src/extra_test.rs`.
+    let lib_orig = fs::read_to_string(repo.join("src/lib.rs")).unwrap();
+    fs::write(repo.join("src/lib.rs"), format!("pub mod self_test;\n#[cfg(test)]\nmod extra_test;\n\n{lib_orig}")).unwrap();
+    fs::write(
+        repo.join("src/self_test.rs"),
+        r#"/// Runtime self-test helper (shipped production code).
+pub fn init_wait_is_blocking() -> bool {
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn smoke_existing() {
+        let _ = init_wait_is_blocking();
+    }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/extra_test.rs"),
+        "fn expected_len() -> usize { 10 }\n\n#[test]\nfn extra_ok() {\n    assert!(crate::is_valid_len(expected_len()));\n}\n",
+    )
+    .unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "add shipped self_test and cfg(test) extra_test"]);
+    let base = git(&repo, &["rev-parse", "HEAD"]);
+
+    // 1. Editing ONLY the shipped runtime code in `src/self_test.rs` with no test
+    //    must be rejected (it is production code, not a test-only file!).
+    git(&repo, &["checkout", "-q", "-b", "code-only-self-test", &base]);
+    let st_src = fs::read_to_string(repo.join("src/self_test.rs")).unwrap();
+    fs::write(repo.join("src/self_test.rs"), st_src.replace("false", "true")).unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "fix init_wait without adding a test"]);
+    let out_no_test = run_causal(&repo, &target, &["--base", &base, "--head", "HEAD", "--mode", "fix", "--json"]);
+    let s_no_test = String::from_utf8_lossy(&out_no_test.stdout);
+    assert!(
+        !out_no_test.status.success() && s_no_test.contains("\"ok\": false"),
+        "shipped-code-only edit in src/self_test.rs must NOT pass as test-only:\n{s_no_test}\n{}",
+        String::from_utf8_lossy(&out_no_test.stderr)
+    );
+
+    // 2. Fixing `src/self_test.rs` AND adding a `#[test]` inside its `#[cfg(test)]`
+    //    block splits cleanly: BASE + test_patch fails RED, HEAD passes GREEN.
+    git(&repo, &["checkout", "-q", "-b", "fix-self-test", &base]);
+    let fixed_with_test = st_src.replace("false", "true").replace(
+        "    #[test]\n    fn smoke_existing() {\n        let _ = init_wait_is_blocking();\n    }",
+        "    #[test]\n    fn smoke_existing() {\n        let _ = init_wait_is_blocking();\n    }\n\n    #[test]\n    fn blocks_not_yields() {\n        assert!(init_wait_is_blocking());\n    }",
+    );
+    fs::write(repo.join("src/self_test.rs"), fixed_with_test).unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "fix self_test init_wait with inline cfg(test) regression test"]);
+    let out_fix = run_causal(&repo, &target, &["--base", &base, "--head", "HEAD", "--mode", "fix", "--json"]);
+    let s_fix = String::from_utf8_lossy(&out_fix.stdout);
+    assert!(
+        out_fix.status.success() && s_fix.contains("\"base_outcome\": \"RUNTIME_FAIL\"") && s_fix.contains("\"head_outcome\": \"PASSED\""),
+        "src/self_test.rs fix + inline #[cfg(test)] test must split RED -> GREEN:\n{s_fix}\n{}",
+        String::from_utf8_lossy(&out_fix.stderr)
+    );
+
+    // 3. A `#[cfg(test)] mod extra_test;` file STILL counts as a whole-test file
+    //    (shared helper edits + new test move together into test_patch).
+    git(&repo, &["checkout", "-q", "-b", "cfg-test-mod", &base]);
+    fs::write(repo.join("src/lib.rs"), fs::read_to_string(repo.join("src/lib.rs")).unwrap().replace("n <= 64", "n > 0 && n <= 64")).unwrap();
+    fs::write(
+        repo.join("src/extra_test.rs"),
+        "fn zero_len() -> usize { 0 }\nfn expected_len() -> usize { 10 }\n\n#[test]\nfn extra_ok() {\n    assert!(crate::is_valid_len(expected_len()));\n}\n\n#[test]\nfn extra_rejects_zero() {\n    assert!(!crate::is_valid_len(zero_len()));\n}\n",
+    )
+    .unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "fix zero boundary tested via #[cfg(test)] mod extra_test"]);
+    let out_extra = run_causal(&repo, &target, &["--base", &base, "--head", "HEAD", "--mode", "fix", "--json"]);
+    let s_extra = String::from_utf8_lossy(&out_extra.stdout);
+    assert!(
+        out_extra.status.success() && s_extra.contains("\"base_outcome\": \"RUNTIME_FAIL\"") && s_extra.contains("\"head_outcome\": \"PASSED\""),
+        "#[cfg(test)] mod extra_test helper + test must still split cleanly as whole-test file:\n{s_extra}\n{}",
+        String::from_utf8_lossy(&out_extra.stderr)
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
