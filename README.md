@@ -15,7 +15,7 @@ Implements Half 1 of [Servil Software Factory Manual — Chapter 2: Causal Testi
    - `TIMEOUT` (bounded execution with clean child termination)
 4. Runs the exact same targeted tests on `HEAD` and confirms **GREEN**.
 
-Status: experimental (pre-1.0, dogfooded across `servil-software-factory` repositories). Zero third-party dependencies, `unsafe_code = "forbid"`, `clippy::cast_possible_truncation = "deny"`.
+Status: experimental (pre-1.0, dogfooded across `servil-software-factory` repositories). Zero third-party dependencies, `unsafe_code = "forbid"`, `clippy::correctness = "deny"`.
 
 ## Install
 
