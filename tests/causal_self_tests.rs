@@ -617,3 +617,170 @@ mod tests {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn multi_commit_mode_inference_handles_api_plus_fix_and_untagged_docs() {
+    let root = temp_root("multi-commit-api-fix");
+    let (repo, target, base) = setup_base_repo(&root);
+    let lib_base = fs::read_to_string(repo.join("src/lib.rs")).unwrap();
+
+    // Case A: Commit 1 adds a new public API (`Causal-Mode: api`), Commit 2 fixes a bug
+    // in that API (`Causal-Mode: fix`). Across `base..head`, BASE + test_diff legitimately
+    // hits COMPILE_ERROR because the new symbol does not exist on BASE; mode must infer `api`.
+    git(&repo, &["checkout", "-q", "-b", "api-plus-fix", &base]);
+    fs::write(repo.join("src/lib.rs"), format!("{lib_base}\npub fn double_len(n: usize) -> usize {{ n }}\n")).unwrap();
+    fs::write(
+        repo.join("tests/basic.rs"),
+        "#[test]\nfn basic_ok() {\n    assert!(mini::is_valid_len(10));\n}\n\n#[test]\nfn double_len_works() {\n    assert_eq!(mini::double_len(3), 6);\n}\n",
+    )
+    .unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "feat: add double_len\n\nCausal-Mode: api"]);
+
+    fs::write(repo.join("src/lib.rs"), format!("{lib_base}\npub fn double_len(n: usize) -> usize {{ n * 2 }}\n")).unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "fix: multiply by 2 in double_len\n\nCausal-Mode: fix"]);
+
+    let out_a = run_causal(&repo, &target, &["--base", &base, "--head", "HEAD", "--json"]);
+    let s_a = String::from_utf8_lossy(&out_a.stdout);
+    assert!(
+        out_a.status.success() && s_a.contains("\"mode\": \"api\"") && s_a.contains("\"base_outcome\": \"COMPILE_ERROR\""),
+        "api + fix multi-commit PR should infer mode=api and pass on BASE COMPILE_ERROR:\n{s_a}\n{}",
+        String::from_utf8_lossy(&out_a.stderr)
+    );
+
+    // Case B: Commit 1 (`Causal-Mode: api`) + Commit 2 (untagged docs-only commit)
+    // must STILL infer `api`, not escalate to `fix`!
+    git(&repo, &["checkout", "-q", "-b", "api-plus-docs", &base]);
+    fs::write(repo.join("src/lib.rs"), format!("{lib_base}\npub fn triple_len(n: usize) -> usize {{ n * 3 }}\n")).unwrap();
+    fs::write(
+        repo.join("tests/basic.rs"),
+        "#[test]\nfn basic_ok() {\n    assert!(mini::is_valid_len(10));\n}\n\n#[test]\nfn triple_len_works() {\n    assert_eq!(mini::triple_len(3), 9);\n}\n",
+    )
+    .unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "feat: add triple_len\n\nCausal-Mode: api"]);
+
+    fs::write(repo.join("CHANGELOG.md"), "# Changelog\n\n- Added triple_len\n").unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "docs: update changelog"]);
+
+    let out_b = run_causal(&repo, &target, &["--base", &base, "--head", "HEAD", "--json"]);
+    let s_b = String::from_utf8_lossy(&out_b.stdout);
+    assert!(
+        out_b.status.success() && s_b.contains("\"mode\": \"api\""),
+        "api + untagged docs commit should remain mode=api:\n{s_b}\n{}",
+        String::from_utf8_lossy(&out_b.stderr)
+    );
+
+    // Case C: Commit 1 (`Causal-Mode: refactor`) + Commit 2 (untagged docs-only commit)
+    // must remain `refactor` (untagged docs commit does not escalate to `fix`).
+    git(&repo, &["checkout", "-q", "-b", "refactor-plus-docs", &base]);
+    fs::write(repo.join("src/lib.rs"), lib_base.replace("n <= 64", "const MAX_LEN: usize = 64;\n    n <= MAX_LEN")).unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "refactor: extract MAX_LEN\n\nCausal-Mode: refactor"]);
+
+    fs::write(repo.join("README.md"), "# mini\n").unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "docs: add readme"]);
+
+    let out_c = run_causal(&repo, &target, &["--base", &base, "--head", "HEAD", "--json"]);
+    let s_c = String::from_utf8_lossy(&out_c.stdout);
+    assert!(
+        out_c.status.success() && s_c.contains("\"mode\": \"refactor\""),
+        "refactor + untagged docs commit should remain mode=refactor:\n{s_c}\n{}",
+        String::from_utf8_lossy(&out_c.stderr)
+    );
+
+    // Case D: Commit 1 (`Causal-Mode: refactor`) + Commit 2 (untagged Rust code commit, no test)
+    // MUST still fail closed as `fix` (`NO_TESTS_MATCHED`).
+    git(&repo, &["checkout", "-q", "-b", "refactor-plus-untagged-code", &base]);
+    fs::write(repo.join("src/lib.rs"), lib_base.replace("n <= 64", "const MAX_LEN: usize = 64;\n    n <= MAX_LEN")).unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "refactor: extract MAX_LEN\n\nCausal-Mode: refactor"]);
+
+    fs::write(repo.join("src/lib.rs"), lib_base.replace("n <= 64", "n > 0 && n <= 64")).unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "fix zero without trailer or test"]);
+
+    let out_d = run_causal(&repo, &target, &["--base", &base, "--head", "HEAD", "--json"]);
+    let s_d = String::from_utf8_lossy(&out_d.stdout);
+    assert!(
+        !out_d.status.success() && s_d.contains("\"mode\": \"fix\"") && s_d.contains("\"base_outcome\": \"NO_TESTS_MATCHED\""),
+        "refactor + untagged Rust code commit MUST fail closed as mode=fix:\n{s_d}\n{}",
+        String::from_utf8_lossy(&out_d.stderr)
+    );
+
+    // Case E: Commit 1 (`Causal-Mode: fix`) + Commit 2 (`Causal-Mode: refactor`) with NO `api`
+    // commit MUST still infer `fix` and reject `COMPILE_ERROR` on BASE.
+    git(&repo, &["checkout", "-q", "-b", "fix-plus-refactor", &base]);
+    fs::write(repo.join("src/lib.rs"), format!("{lib_base}\npub fn hidden_new() -> bool {{ true }}\n")).unwrap();
+    fs::write(
+        repo.join("tests/basic.rs"),
+        "#[test]\nfn basic_ok() {\n    assert!(mini::is_valid_len(10));\n}\n\n#[test]\nfn calls_hidden_new() {\n    assert!(mini::hidden_new());\n}\n",
+    )
+    .unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "fix: something\n\nCausal-Mode: fix"]);
+
+    fs::write(repo.join("README.md"), "# note\n").unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "refactor: note\n\nCausal-Mode: refactor"]);
+
+    let out_e = run_causal(&repo, &target, &["--base", &base, "--head", "HEAD", "--json"]);
+    let s_e = String::from_utf8_lossy(&out_e.stdout);
+    assert!(
+        !out_e.status.success() && s_e.contains("\"mode\": \"fix\"") && s_e.contains("\"base_outcome\": \"COMPILE_ERROR\""),
+        "fix + refactor without api MUST still infer mode=fix and reject COMPILE_ERROR:\n{s_e}\n{}",
+        String::from_utf8_lossy(&out_e.stderr)
+    );
+
+    // Case F: Docs-only commit tagged `Causal-Mode: api` + code commit tagged `Causal-Mode: fix`
+    // MUST NOT relax `fix` to `api` because a docs-only commit cannot introduce new code symbols.
+    git(&repo, &["checkout", "-q", "-b", "docs-api-plus-fix", &base]);
+    fs::write(repo.join("README.md"), "# api docs only\n").unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "docs: mention future api\n\nCausal-Mode: api"]);
+
+    fs::write(repo.join("src/lib.rs"), format!("{lib_base}\npub fn stealth_new() -> bool {{ true }}\n")).unwrap();
+    fs::write(
+        repo.join("tests/basic.rs"),
+        "#[test]\nfn basic_ok() {\n    assert!(mini::is_valid_len(10));\n}\n\n#[test]\nfn calls_stealth_new() {\n    assert!(mini::stealth_new());\n}\n",
+    )
+    .unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "fix: stealth\n\nCausal-Mode: fix"]);
+
+    let out_f = run_causal(&repo, &target, &["--base", &base, "--head", "HEAD", "--json"]);
+    let s_f = String::from_utf8_lossy(&out_f.stdout);
+    assert!(
+        !out_f.status.success() && s_f.contains("\"mode\": \"fix\"") && s_f.contains("\"base_outcome\": \"COMPILE_ERROR\""),
+        "docs-only Causal-Mode: api + code fix MUST still infer mode=fix and reject COMPILE_ERROR:\n{s_f}\n{}",
+        String::from_utf8_lossy(&out_f.stderr)
+    );
+
+    // Case G: `Causal-Mode: refactor` + untagged test-only commit (already passing on BASE)
+    // MUST still escalate to `fix` and reject the non-causal test (`PASSED` on BASE).
+    git(&repo, &["checkout", "-q", "-b", "refactor-plus-untagged-test", &base]);
+    fs::write(repo.join("src/lib.rs"), lib_base.replace("n <= 64", "const MAX_LEN: usize = 64;\n    n <= MAX_LEN")).unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "refactor: extract MAX_LEN\n\nCausal-Mode: refactor"]);
+
+    fs::write(
+        repo.join("tests/basic.rs"),
+        "#[test]\nfn basic_ok() {\n    assert!(mini::is_valid_len(10));\n}\n\n#[test]\nfn already_passes_on_base() {\n    assert!(mini::is_valid_len(64));\n}\n",
+    )
+    .unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "test: add tautological test without trailer"]);
+
+    let out_g = run_causal(&repo, &target, &["--base", &base, "--head", "HEAD", "--json"]);
+    let s_g = String::from_utf8_lossy(&out_g.stdout);
+    assert!(
+        !out_g.status.success() && s_g.contains("\"mode\": \"fix\"") && s_g.contains("\"base_outcome\": \"PASSED\""),
+        "refactor + untagged test commit MUST escalate to mode=fix and reject BASE PASSED:\n{s_g}\n{}",
+        String::from_utf8_lossy(&out_g.stderr)
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}

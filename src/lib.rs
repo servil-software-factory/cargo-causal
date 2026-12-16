@@ -46,34 +46,62 @@ pub struct CheckConfig {
 }
 
 /// Infer commit mode from `Causal-Mode: <mode>` git trailers across non-merge
-/// commits in `base..head`. Strictest mode wins (`fix > api > perf > refactor`)
-/// so a trailing refactor commit cannot weaken an earlier fix in the same PR.
+/// commits in `base..head`.
+///
+/// - `fix` and `api` both strictly require a causal witness (rejecting tests
+///   that already pass on `BASE`), so a trailing `refactor`/`perf` commit can
+///   never weaken an earlier `fix`/`api` commit.
+/// - Because any `Causal-Mode: api` commit introduces new symbols absent from
+///   `BASE`, combining `api` with `fix` (or untagged commits) in one PR yields
+///   `Mode::Api` rather than falsely failing on expected `BASE` compile errors.
+/// - Untagged commits that touch only non-code files (e.g. docs, changelogs,
+///   manifests) do not escalate the inferred mode to `Mode::Fix`; untagged
+///   commits touching tracked code or test files still fail closed to `Mode::Fix`.
 pub fn infer_mode(repo: &Path, base: &str, head: &str) -> Result<Mode, String> {
     let out = Command::new("git")
         .current_dir(repo)
         .env("GIT_TERMINAL_PROMPT", "0")
-        .args(["log", "--no-merges", "--format=%B%x00", &format!("{base}..{head}")])
+        .args(["log", "--no-merges", "--format=%H%x00%B%x00", &format!("{base}..{head}")])
         .output()
         .map_err(|e| format!("spawn git log: {e}"))?;
     if !out.status.success() {
         return Err(format!("git log {base}..{head} failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
     }
     let raw = String::from_utf8_lossy(&out.stdout);
-    let commit_msgs: Vec<&str> = raw.split('\0').filter(|c| !c.trim().is_empty()).collect();
-    if !commit_msgs.is_empty() {
+    let mut parts = raw.split('\0');
+    let mut commits: Vec<(&str, &str)> = Vec::new();
+    while let Some(sha_raw) = parts.next() {
+        let sha = sha_raw.trim();
+        if sha.is_empty() {
+            continue;
+        }
+        let Some(msg) = parts.next() else {
+            break;
+        };
+        commits.push((sha, msg));
+    }
+    if !commits.is_empty() {
         let mut any_explicit = false;
+        let mut saw_api = false;
         let mut strictest = Mode::Refactor;
-        for msg in &commit_msgs {
+        for (sha, msg) in &commits {
             match extract_causal_trailer(msg) {
                 Some(m) => {
                     any_explicit = true;
+                    if m == Mode::Api && commit_touches_code_or_test(repo, sha)? {
+                        saw_api = true;
+                    }
                     strictest = strictest.max(m);
                 }
-                None => strictest = Mode::Fix,
+                None => {
+                    if commit_touches_code_or_test(repo, sha)? {
+                        strictest = strictest.max(Mode::Fix);
+                    }
+                }
             }
         }
         if any_explicit {
-            return Ok(strictest);
+            return Ok(if saw_api { Mode::Api } else { strictest });
         }
         if let Some(m) = std::env::var("CARGO_CAUSAL_PR_BODY").ok().as_deref().and_then(extract_causal_trailer) {
             return Ok(m);
@@ -94,6 +122,20 @@ pub fn infer_mode(repo: &Path, base: &str, head: &str) -> Result<Mode, String> {
         return Ok(m);
     }
     Ok(Mode::Fix)
+}
+
+fn commit_touches_code_or_test(repo: &Path, sha: &str) -> Result<bool, String> {
+    let out = Command::new("git")
+        .current_dir(repo)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args(["diff-tree", "--no-commit-id", "--name-only", "-r", "-z", "--root", sha])
+        .output()
+        .map_err(|e| format!("spawn git diff-tree {sha}: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("git diff-tree {sha} failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    let raw = String::from_utf8_lossy(&out.stdout);
+    Ok(raw.split('\0').filter(|p| !p.is_empty()).any(git_split::is_tracked_code_or_test_path))
 }
 
 fn extract_causal_trailer(commit_msg: &str) -> Option<Mode> {

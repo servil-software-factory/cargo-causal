@@ -252,6 +252,12 @@ pub fn is_gate_or_verifier_code(rel_path: &str) -> bool {
     rel_path.ends_with(".rs") && (rel_path.contains("/verify") || rel_path.contains("verifier"))
 }
 
+/// Returns true if `rel_path` is a code or test file tracked by `split_diff`
+/// (Rust sources, Python tests/tools, or verifier/gate shell scripts).
+pub fn is_tracked_code_or_test_path(rel_path: &str) -> bool {
+    is_rust_file(rel_path) || is_python_test_file(rel_path) || is_python_code_file(rel_path) || is_gate_or_verifier_code(rel_path)
+}
+
 /// Line-level classification of a Rust source file into test-only lines
 /// (`#[cfg(test)]` blocks, `#[test]` items), doc-comment lines, and doctest fence lines.
 #[derive(Clone, Debug, Default)]

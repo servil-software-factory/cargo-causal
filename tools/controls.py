@@ -58,6 +58,24 @@ CONTROLS = [
         "    if let Some(cfg_test) = parent_mod_cfg_test(repo, rev, rel_path) {\n        return cfg_test;\n    }",
         "    if rel_path.ends_with(\"_test.rs\") {\n        return true;\n    }",
     ),
+    (
+        "escalate-api-plus-fix-to-fix",
+        "src/lib.rs",
+        "            return Ok(if saw_api { Mode::Api } else { strictest });",
+        "            return Ok(strictest);",
+    ),
+    (
+        "escalate-untagged-docs-to-fix",
+        "src/lib.rs",
+        "                    if commit_touches_code_or_test(repo, sha)? {\n                        strictest = strictest.max(Mode::Fix);\n                    }",
+        "                    strictest = strictest.max(Mode::Fix);",
+    ),
+    (
+        "allow-docs-only-api-to-override-fix",
+        "src/lib.rs",
+        "                    if m == Mode::Api && commit_touches_code_or_test(repo, sha)? {\n                        saw_api = true;\n                    }",
+        "                    if m == Mode::Api {\n                        saw_api = true;\n                    }",
+    ),
 ]
 
 
