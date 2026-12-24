@@ -141,7 +141,11 @@ fn commit_touches_code_or_test(repo: &Path, sha: &str) -> Result<bool, String> {
 fn extract_causal_trailer(commit_msg: &str) -> Option<Mode> {
     commit_msg.lines().find_map(|line| {
         let (k, v) = line.trim().split_once(':')?;
-        k.trim().eq_ignore_ascii_case("causal-mode").then(|| Mode::parse(v.trim()).ok()).flatten()
+        if !k.trim().eq_ignore_ascii_case("causal-mode") {
+            return None;
+        }
+        let tok = v.split_whitespace().next()?.trim_end_matches([',', ';', '.']);
+        Mode::parse(tok).ok()
     })
 }
 
@@ -360,7 +364,24 @@ pub fn run_causal_check(cfg: &CheckConfig) -> Result<Verdict, String> {
 
     let base_target = cfg.target_dir.join("base");
     let head_target = cfg.target_dir.join("head");
-    let base_res = run_suite(&wt_base, &split, cfg, &base_target, false)?;
+    let mut base_res = run_suite(&wt_base, &split, cfg, &base_target, false)?;
+    let mut used_integration_fallback = false;
+    if mode == Mode::Fix
+        && base_res.outcome == Outcome::CompileError
+        && let Some(int_split) = split.integration_only()
+    {
+        let wt_base_int = scratch.add("wt-base-int", &cfg.base)?;
+        let int_patch_path = scratch.root().join("int-test.patch");
+        fs::write(&int_patch_path, &int_split.test_patch).map_err(|e| format!("write int-test.patch: {e}"))?;
+        if git_apply(&wt_base_int, &int_patch_path)?.is_ok() {
+            let base_int_target = cfg.target_dir.join("base-int");
+            let int_res = run_suite(&wt_base_int, &int_split, cfg, &base_int_target, false)?;
+            if matches!(int_res.outcome, Outcome::RuntimeFail | Outcome::Passed) {
+                base_res = int_res;
+                used_integration_fallback = true;
+            }
+        }
+    }
     verdict.base_outcome = base_res.outcome;
     verdict.base_tests_run = base_res.tests_run;
 
@@ -384,10 +405,17 @@ pub fn run_causal_check(cfg: &CheckConfig) -> Result<Verdict, String> {
         match (mode, base_res.outcome) {
             (Mode::Fix, Outcome::RuntimeFail) => (
                 true,
-                format!(
-                    "Causal RED->GREEN confirmed ({} test(s) failed at runtime on {} and {} passed on {}).",
-                    base_res.tests_run, cfg.base, head_res.tests_run, cfg.head
-                ),
+                if used_integration_fallback {
+                    format!(
+                        "Causal RED->GREEN confirmed via integration tests ({} integration test(s) failed at runtime on {} while inline unit-test hunks reshaped internal signatures; {} total affected test(s) passed on {}).",
+                        base_res.tests_run, cfg.base, head_res.tests_run, cfg.head
+                    )
+                } else {
+                    format!(
+                        "Causal RED->GREEN confirmed ({} test(s) failed at runtime on {} and {} passed on {}).",
+                        base_res.tests_run, cfg.base, head_res.tests_run, cfg.head
+                    )
+                },
             ),
             (Mode::Fix, Outcome::Passed) => (
                 false,

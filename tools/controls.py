@@ -76,6 +76,18 @@ CONTROLS = [
         "                    if m == Mode::Api && commit_touches_code_or_test(repo, sha)? {\n                        saw_api = true;\n                    }",
         "                    if m == Mode::Api {\n                        saw_api = true;\n                    }",
     ),
+    (
+        "disable-integration-fallback-on-unit-reshape",
+        "src/lib.rs",
+        "    if mode == Mode::Fix\n        && base_res.outcome == Outcome::CompileError\n        && let Some(int_split) = split.integration_only()",
+        "    if false && mode == Mode::Fix\n        && base_res.outcome == Outcome::CompileError\n        && let Some(int_split) = split.integration_only()",
+    ),
+    (
+        "reject-causal-mode-trailing-note",
+        "src/lib.rs",
+        "        let tok = v.split_whitespace().next()?.trim_end_matches([',', ';', '.']);",
+        "        let tok = v.trim();",
+    ),
 ]
 
 

@@ -36,9 +36,48 @@ pub struct SplitResult {
     pub code_manifest_dirs: BTreeSet<PathBuf>,
     /// Added/modified Python `unittest` test files (`tools/**/test_*.py`, `*_test.py`).
     pub py_test_files: Vec<String>,
+    /// Subset of `test_patch` containing only standalone Cargo integration/benchmark test
+    /// files (`tests/**`, `**/tests/**`, `benches/**`) and Python test files (excluding
+    /// inline `src/**` `#[cfg(test)]` hunks and doctests). Used as a `fix`-mode fallback
+    /// when reshaped internal helper signatures cause `BASE + full_test_diff` to fail
+    /// compilation even though integration tests provide a pure semantic `RED -> GREEN` witness.
+    pub integration_test_patch: String,
+    /// Per-manifest test targets belonging strictly to `integration_test_patch`.
+    pub integration_manifest_targets: BTreeMap<PathBuf, ManifestTarget>,
     /// Changed verifier / gate implementation files that cannot be exempted by
     /// `Causal-Mode: refactor|perf` without a test diff.
     pub verifier_files: Vec<String>,
+}
+
+impl SplitResult {
+    /// Return a standalone integration-test subset when `test_patch` mixes integration
+    /// tests with inline `src/**` unit-test hunks or doctests.
+    pub fn integration_only(&self) -> Option<Self> {
+        if self.integration_test_patch.trim().is_empty()
+            || self.integration_test_patch == self.test_patch
+            || (self.integration_manifest_targets.is_empty() && self.py_test_files.is_empty())
+        {
+            return None;
+        }
+        let mut affected = BTreeSet::new();
+        for tgt in self.integration_manifest_targets.values() {
+            affected.extend(tgt.tests.iter().cloned());
+        }
+        Some(Self {
+            test_patch: self.integration_test_patch.clone(),
+            affected_tests: affected.into_iter().collect(),
+            doctests_touched: false,
+            code_files: self.code_files.clone(),
+            test_files: self.test_files.clone(),
+            manifest_targets: self.integration_manifest_targets.clone(),
+            added_code_lines: BTreeMap::new(),
+            code_manifest_dirs: BTreeSet::new(),
+            py_test_files: self.py_test_files.clone(),
+            integration_test_patch: String::new(),
+            integration_manifest_targets: BTreeMap::new(),
+            verifier_files: self.verifier_files.clone(),
+        })
+    }
 }
 
 /// Returns true if `rel_path` is a Cargo integration test or benchmark target.
@@ -716,9 +755,11 @@ pub fn split_diff(repo: &Path, base: &str, head: &str) -> Result<SplitResult, St
     let file_diffs = parse_unified_diff(&raw);
 
     let mut test_patch = String::new();
+    let mut integration_test_patch = String::new();
     let mut code_files = BTreeSet::new();
     let mut test_files = BTreeSet::new();
     let mut per_manifest: BTreeMap<PathBuf, (BTreeSet<String>, bool)> = BTreeMap::new();
+    let mut int_per_manifest: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
     let mut added_code_lines: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
     let mut code_manifest_dirs: BTreeSet<PathBuf> = BTreeSet::new();
     let mut py_test_files: BTreeSet<String> = BTreeSet::new();
@@ -731,6 +772,7 @@ pub fn split_diff(repo: &Path, base: &str, head: &str) -> Result<SplitResult, St
                 py_test_files.insert(fd.path.clone());
             }
             append_file_patch(&mut test_patch, &fd.header_lines, &fd.hunks);
+            append_file_patch(&mut integration_test_patch, &fd.header_lines, &fd.hunks);
             continue;
         }
         if is_python_code_file(&fd.path) || (!is_rust_file(&fd.path) && is_gate_or_verifier_code(&fd.path)) {
@@ -751,20 +793,30 @@ pub fn split_diff(repo: &Path, base: &str, head: &str) -> Result<SplitResult, St
         let manifest_dir = find_manifest_dir(repo, head, &fd.path);
 
         if is_whole_test_rust_file(repo, inspect_rev, &fd.path, inspect_src.as_deref()) {
+            let is_integration = is_cargo_test_target(&fd.path);
             test_files.insert(fd.path.clone());
             append_file_patch(&mut test_patch, &fd.header_lines, &fd.hunks);
-            let entry = per_manifest.entry(manifest_dir).or_default();
+            if is_integration {
+                append_file_patch(&mut integration_test_patch, &fd.header_lines, &fd.hunks);
+            }
+            let entry = per_manifest.entry(manifest_dir.clone()).or_default();
             for h in &fd.hunks {
                 let (_old_lns, new_lns) = hunk_old_and_new_lines(h);
                 for ln in new_lns {
                     if let Some(Some(name)) = head_map.test_fn_by_line.get(ln) {
                         entry.0.insert(name.clone());
+                        if is_integration {
+                            int_per_manifest.entry(manifest_dir.clone()).or_default().insert(name.clone());
+                        }
                     }
                 }
             }
             if fd.is_new_file {
                 for name in head_map.test_fn_by_line.iter().flatten() {
                     entry.0.insert(name.clone());
+                    if is_integration {
+                        int_per_manifest.entry(manifest_dir.clone()).or_default().insert(name.clone());
+                    }
                 }
             }
             continue;
@@ -830,6 +882,12 @@ pub fn split_diff(repo: &Path, base: &str, head: &str) -> Result<SplitResult, St
         })
         .collect();
 
+    let integration_manifest_targets = int_per_manifest
+        .into_iter()
+        .filter(|(_, tests)| !tests.is_empty())
+        .map(|(dir, tests)| (dir, ManifestTarget { tests: tests.into_iter().collect(), doctests: false }))
+        .collect();
+
     Ok(SplitResult {
         test_patch,
         affected_tests: affected_set.into_iter().collect(),
@@ -840,6 +898,8 @@ pub fn split_diff(repo: &Path, base: &str, head: &str) -> Result<SplitResult, St
         added_code_lines,
         code_manifest_dirs,
         py_test_files: py_test_files.into_iter().collect(),
+        integration_test_patch,
+        integration_manifest_targets,
         verifier_files: verifier_files.into_iter().collect(),
     })
 }

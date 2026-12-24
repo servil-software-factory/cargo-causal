@@ -784,3 +784,117 @@ fn multi_commit_mode_inference_handles_api_plus_fix_and_untagged_docs() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn fix_mode_falls_back_to_integration_tests_when_unit_tests_reshape_internal_signatures_and_allows_trailer_notes() {
+    let root = temp_root("integration-fallback-and-trailer");
+    let repo = root.join("repo");
+    let target = root.join("target");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::create_dir_all(repo.join("tests")).unwrap();
+
+    git(&repo, &["init", "-b", "main", "-q"]);
+    git(&repo, &["config", "user.name", "Test"]);
+    git(&repo, &["config", "user.email", "t@e"]);
+    fs::write(repo.join("Cargo.toml"), "[package]\nname = \"mini\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+    let lib_base = "\
+fn helper(n: usize) -> bool {
+    n <= 64
+}
+
+pub fn is_valid_len(n: usize) -> bool {
+    helper(n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn unit_helper() {
+        assert!(helper(10));
+    }
+}
+";
+    fs::write(repo.join("src/lib.rs"), lib_base).unwrap();
+    fs::write(repo.join("tests/basic.rs"), "#[test]\nfn basic_ok() {\n    assert!(mini::is_valid_len(10));\n}\n").unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "base"]);
+    let base = git(&repo, &["rev-parse", "HEAD"]);
+
+    // Case 1: Real bug fix that reshapes private `helper(n, allow_zero)` (causing BASE + unit_test_diff
+    // to fail compilation!) while adding a genuine RED->GREEN integration test in `tests/basic.rs`.
+    git(&repo, &["checkout", "-q", "-b", "fix-with-unit-reshape", &base]);
+    let lib_fixed = "\
+fn helper(n: usize, min: usize) -> bool {
+    n >= min && n <= 64
+}
+
+pub fn is_valid_len(n: usize) -> bool {
+    helper(n, 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn unit_helper() {
+        assert!(helper(10, 1));
+        assert!(!helper(0, 1));
+    }
+}
+";
+    fs::write(repo.join("src/lib.rs"), lib_fixed).unwrap();
+    fs::write(
+        repo.join("tests/basic.rs"),
+        "#[test]\nfn basic_ok() {\n    assert!(mini::is_valid_len(10));\n}\n\n#[test]\nfn rejects_zero_len() {\n    assert!(!mini::is_valid_len(0));\n}\n",
+    )
+    .unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "fix: reject zero len and reshape private helper"]);
+
+    let out1 = run_causal(&repo, &target, &["--base", &base, "--head", "HEAD", "--json"]);
+    let s1 = String::from_utf8_lossy(&out1.stdout);
+    assert!(
+        out1.status.success()
+            && s1.contains("\"mode\": \"fix\"")
+            && s1.contains("\"base_outcome\": \"RUNTIME_FAIL\"")
+            && s1.contains("\"head_outcome\": \"PASSED\""),
+        "fix with reshaped unit helper + real RED->GREEN integration test MUST pass via integration fallback:\n{s1}\n{}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+
+    // Case 2: Vacuous integration test + reshaped unit helper MUST STILL FAIL (`PASSED` on BASE)!
+    git(&repo, &["checkout", "-q", "-b", "vacuous-int-with-unit-reshape", &base]);
+    fs::write(repo.join("src/lib.rs"), lib_fixed).unwrap();
+    fs::write(
+        repo.join("tests/basic.rs"),
+        "#[test]\nfn basic_ok() {\n    assert!(mini::is_valid_len(10));\n}\n\n#[test]\nfn vacuous_check() {\n    assert!(mini::is_valid_len(64));\n}\n",
+    )
+    .unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "fix: vacuous integration test"]);
+
+    let out2 = run_causal(&repo, &target, &["--base", &base, "--head", "HEAD", "--json"]);
+    let s2 = String::from_utf8_lossy(&out2.stdout);
+    assert!(
+        !out2.status.success() && s2.contains("\"base_outcome\": \"PASSED\""),
+        "vacuous integration test MUST still fail closed even when unit tests fail to compile on BASE:\n{s2}\n{}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+
+    // Case 3: `Causal-Mode:` trailer with trailing explanatory prose parses the leading mode token cleanly!
+    git(&repo, &["checkout", "-q", "-b", "trailer-with-prose", &base]);
+    fs::write(repo.join("src/lib.rs"), lib_base.replace("n <= 64", "const MAX: usize = 64;\n    n <= MAX")).unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "refactor: extract MAX\n\nCausal-Mode: refactor (internal constant extraction)"]);
+
+    let out3 = run_causal(&repo, &target, &["--base", &base, "--head", "HEAD", "--json"]);
+    let s3 = String::from_utf8_lossy(&out3.stdout);
+    assert!(
+        out3.status.success() && s3.contains("\"mode\": \"refactor\""),
+        "Causal-Mode trailer with trailing prose note MUST parse leading mode token:\n{s3}\n{}",
+        String::from_utf8_lossy(&out3.stderr)
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
